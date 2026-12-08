@@ -30,7 +30,15 @@ case "$MODE" in
     ;;
   android)
     : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to an NDK (r28c = 28.2.13676358)}"
+    # opus' CMake on aarch64 defines OPUS_ARM_MAY_HAVE_NEON / OPUS_ARM_PRESUME_NEON, which in a
+    # fixed-point build route celt_pitch_xcorr to celt_pitch_xcorr_neon — a 32-bit ARM assembly
+    # routine that is never built for aarch64 (link error). Do what the autotools build does
+    # there: NEON intrinsics only (always present on arm64), no runtime detection.
+    # CFLAGS land after CMake's -D flags on the compile line, so the -U wins.
+    rm -rf "$SRC/build-android"
+    CFLAGS="-UOPUS_ARM_PRESUME_NEON -DOPUS_ARM_MAY_HAVE_NEON_INTR" \
     cmake -S "$SRC" -B "$SRC/build-android" "${common[@]}" \
+      -DOPUS_MAY_HAVE_NEON=OFF \
       -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
       -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-$API"
     cmake --build "$SRC/build-android" -j"$(nproc)"
