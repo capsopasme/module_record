@@ -1,0 +1,24 @@
+[package]
+name = "recctl"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Low-power speech recorder daemon + CLI for KernelSU Next (AAudio, TEN VAD, Opus)"
+publish = false
+
+# No third-party crates on purpose: every line that runs as root on the phone is in this
+# repository (plus libopus built from a pinned commit and the pinned TEN VAD binary).
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+debug = false
+# unwind (not abort): a panic in the recorder thread still runs Drop, which flushes the
+# buffered audio to disk, and the daemon stays up to report the error.
+panic = "unwind"
+
+[profile.test]
+opt-level = 2

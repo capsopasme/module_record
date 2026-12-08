@@ -1,0 +1,22 @@
+#!/sbin/sh
+# Standard module installer stub (Magisk); KernelSU / KernelSU Next / APatch install the zip
+# themselves and run customize.sh directly.
+
+umask 022
+ui_print() { echo "$1"; }
+
+OUTFD=$2
+ZIPFILE=$3
+
+mount /data 2>/dev/null
+if [ ! -f /data/adb/magisk/util_functions.sh ]; then
+  ui_print "! 请在 KernelSU / KernelSU Next / Magisk 管理器中安装"
+  exit 1
+fi
+. /data/adb/magisk/util_functions.sh
+if [ "$MAGISK_VER_CODE" -lt 20400 ]; then
+  ui_print "! 需要 Magisk v20.4+"
+  exit 1
+fi
+install_module
+exit 0

@@ -1,0 +1,116 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 28.2.13676358
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: host tests + VAD accuracy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: packages
+        run: |
+          sudo apt-get update -q
+          # libc++1: the Linux x64 TEN VAD build links libc++.so.1; libogg0: CRC cross-check;
+          # ffmpeg: decodes the produced .opus files
+          sudo apt-get install -yq libc++1 libogg0 ffmpeg
+
+      - name: rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('scripts/fetch-deps.sh', 'scripts/build-opus.sh') }}-host
+
+      - name: dependencies
+        run: |
+          scripts/fetch-deps.sh
+          [ -f deps/opus/build-host/libopus.a ] || scripts/build-opus.sh host
+
+      - name: cargo test
+        env:
+          OPUS_LIB_DIR: ${{ github.workspace }}/deps/opus/build-host
+        run: cargo test --release
+
+      - name: VAD accuracy (TEN VAD testset) + Opus decode check
+        env:
+          OPUS_LIB_DIR: ${{ github.workspace }}/deps/opus/build-host
+          RECCTL_TENVAD: ${{ github.workspace }}/deps/ten-vad/lib/Linux/x64/libten_vad.so
+          RECCTL_DATA_DIR: /tmp/recctl-ci
+        run: |
+          cargo build --release
+          ./target/release/recctl version
+          python3 scripts/eval-vad.py ./target/release/recctl deps/ten-vad/testset | tee vad.txt
+          python3 - <<'EOF'
+          import re, sys
+          t = open("vad.txt").read()
+          f1 = float(re.search(r"F1 ([0-9.]+)", t).group(1))
+          kept = float(re.search(r"stored: ([0-9.]+)%", t).group(1))
+          if f1 < 0.90 or kept < 99.0:
+              sys.exit(f"VAD regression: F1 {f1}, speech kept {kept}%")
+          EOF
+          ./target/release/recctl encode deps/ten-vad/testset/testset-audio-01.wav /tmp/enc
+          for f in /tmp/enc/*/*.opus; do ffmpeg -v error -i "$f" -f null - && echo "decoded $f"; done
+
+  android:
+    name: arm64 module zip
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: NDK
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('scripts/fetch-deps.sh', 'scripts/build-opus.sh') }}-android-${{ env.NDK_VERSION }}
+
+      - name: build
+        run: |
+          scripts/fetch-deps.sh
+          scripts/build-android.sh
+
+      - name: inspect
+        run: |
+          B=target/aarch64-linux-android/release/recctl
+          file "$B"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -dW "$B" | grep NEEDED
+          unzip -l dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recctl-module
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+      - name: release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.sha256
