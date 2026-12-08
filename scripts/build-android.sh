@@ -27,6 +27,8 @@ BIN=$ROOT/target/$TARGET/release/recctl
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 IFS=. read -r MA MI PA <<<"$VERSION"
 CODE=$((MA * 10000 + MI * 100 + PA))
+# CI names the artifact after the version
+[ -n "${GITHUB_ENV:-}" ] && echo "RECCTL_VERSION=$VERSION" >>"$GITHUB_ENV"
 
 # every LOAD segment 16 KB aligned (Android 15+ 16 KB page devices)
 if "$TC/llvm-readelf" -lW "$BIN" | awk '$1=="LOAD" && $NF!="0x4000" {bad=1} END {exit bad}'; then
@@ -54,5 +56,10 @@ ZIP=$OUT/recctl-v$VERSION.zip
 rm -f "$ZIP"
 (cd "$STAGE" && zip -qr9 -X "$ZIP" .)
 (cd "$OUT" && sha256sum "$(basename "$ZIP")" >"$(basename "$ZIP").sha256")
+# what KernelSU / Magisk read first: module.prop and customize.sh at the root of the zip
+for f in module.prop customize.sh service.sh bin/recctl lib/libten_vad.so; do
+  unzip -l "$ZIP" "$f" >/dev/null || { echo "zip: $f missing at the root" >&2; exit 1; }
+done
+grep -qx 'id=recctl' "$STAGE/module.prop" || { echo "module.prop: id is not recctl" >&2; exit 1; }
 ls -l "$ZIP" "$STAGE/bin/recctl" "$STAGE/lib/libten_vad.so"
 cat "$ZIP.sha256"

@@ -100,12 +100,14 @@ jobs:
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -dW "$B" | grep NEEDED
           unzip -l dist/*.zip
 
+      # GitHub always wraps an artifact in a zip of its own. Uploading the module's files (not the
+      # module zip) makes that download the flashable zip itself: module.prop at its root.
+      # Exec bits are not kept in artifacts; customize.sh sets every permission at install.
       - uses: actions/upload-artifact@v4
         with:
-          name: recctl-module
-          path: |
-            dist/*.zip
-            dist/*.sha256
+          name: recctl-v${{ env.RECCTL_VERSION }}-flashable
+          path: dist/module/
+          if-no-files-found: error
 
       - name: release
         if: startsWith(github.ref, 'refs/tags/v')

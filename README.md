@@ -24,7 +24,9 @@
 
 ## 安装
 
-1. 从 [Actions](../../actions) 或 Releases 下载 `recctl-v*.zip`，在 KernelSU Next 管理器中安装，然后重启。
+1. 下载刷机包，在 KernelSU Next 管理器中安装，然后重启：
+   - Releases：下载 `recctl-v*.zip`；
+   - [Actions](../../actions)：某次运行的产物 `recctl-v*-flashable`，下载得到的 zip **本身就是刷机包**，直接安装，不要解压。
 2. 开机并**解锁一次屏幕**后（内部存储要解锁后才能写），守护进程就在后台待命了。
 3. 开始和停止录音，任选一种方式：
    - KernelSU 管理器 → 本模块 → 「执行」（切换开始/停止）
