@@ -178,6 +178,10 @@ struct Worker {
     gate: policy::Gate,
     lists: Lists,
     pk: pkgs::Packages,
+    /// packages.list mtime when `pk` was read
+    pk_stamp: Option<std::time::SystemTime>,
+    /// allow-listed packages last reported as not installed
+    missing_logged: Vec<String>,
     ime_max: Duration,
     why: Why,
     wake_at: Option<Instant>,
@@ -225,6 +229,8 @@ impl Worker {
             gate: policy::Gate::default(),
             lists: Lists::default(),
             pk: pkgs::Packages::default(),
+            pk_stamp: None,
+            missing_logged: Vec::new(),
             ime_max: Duration::from_secs(180),
             why: Why::Off,
             wake_at: None,
@@ -258,26 +264,35 @@ impl Worker {
 
     fn load_config(&mut self) {
         let (call, ime, _) = self.cfg_lists();
+        self.pk_stamp = pkgs::stamp();
         self.pk = pkgs::load();
         self.lists = Lists {
             call_apps: self.pk.app_ids(&call),
             ime_apps: self.pk.app_ids(&ime),
         };
         self.ime_max = Duration::from_secs(self.sh.config().int("MIC_IME_MAX_S").max(1) as u64);
-        let missing: Vec<&String> = call
+        let missing: Vec<String> = call
             .iter()
             .chain(ime.iter())
             .filter(|n| !self.pk.by_name.contains_key(*n))
+            .cloned()
             .collect();
-        if !missing.is_empty() && !self.pk.by_name.is_empty() {
-            crate::info!(
-                "mic: not installed (ignored): {}",
-                missing
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        // once per change, not on every re-read after an app update
+        if !self.pk.by_name.is_empty() && missing != self.missing_logged {
+            if !missing.is_empty() {
+                crate::info!("mic: not installed (ignored): {}", missing.join(", "));
+            }
+            self.missing_logged = missing;
+        }
+    }
+
+    /// A reinstalled call app or input method has a new uid: re-read the lists when
+    /// packages.list changed. Called on new recordings, microphone services and mode changes
+    /// only (a stat, no periodic work).
+    fn refresh_packages(&mut self) {
+        let stamp = pkgs::stamp();
+        if stamp.is_some() && stamp != self.pk_stamp {
+            self.load_config();
         }
     }
 
@@ -680,6 +695,8 @@ impl Worker {
             (false, Some(true)) => self.comm_opened = None,
             _ => {}
         }
+        let mode_changed = mode != self.mode;
+        let fgs_changed = mic_fgs != self.mic_fgs;
         self.mode = mode;
         self.mic_fgs = mic_fgs;
         // a state line read before the ack of a mute command may have been taken before it
@@ -696,6 +713,9 @@ impl Worker {
             .collect();
         self.recs = recs;
         self.seen = keys;
+        if !fresh.is_empty() || mode_changed || fgs_changed {
+            self.refresh_packages();
+        }
         self.evaluate();
 
         if self.applied != Some(false) {

@@ -189,7 +189,7 @@ Assistant 原来用 `cmd sensor_privacy` 打开 AOSP 的麦克风隐私开关。
   - 诊断：如果一次通信模式期间始终没有放行，日志会留一行 `mic: communication mode ended, no allowed call app was seen in it`。
 - 语音输入法：白名单输入法录音时放行，停止后保持 1 s；一次连续听写最多 `MIC_IME_MAX_S` 秒，超过后保持断开，直到它停止录音。输入法在 `onWindowHidden` 时就停录，收起键盘麦克风就断开。audio_input 不需要改代码：放行在几十毫秒内完成，开头最多丢掉一两帧。
 - 本模块的录音：不放行。断流的意思就是“现在谁都别听”。
-- 应用匹配用 appId（`uid % 100000`），分身（user 999）和其他用户里的同一个应用都能匹配。
+- 应用匹配用 appId（`uid % 100000`），分身（user 999）和其他用户里的同一个应用都能匹配。包名从 `/data/system/packages.list` 解析成 appId。按包名匹配，所以国内版和 Google Play 版微信（都是 `com.tencent.mm`）一样处理。应用重装后 uid 会变：packages.list 一有变化，下一次出现新录音、麦克风前台服务或模式切换时就重新解析，不需要重开断流。
 
 **为什么守护进程写进 recctl。** recctl 本来就是常驻 root 进程，有 socket、状态推送和日志，只是在主线程之外多一个 `mic` 线程：阻塞在 `poll()` 里，等辅助进程的输出、ALSA 控件事件和控制命令，没有周期定时器。只有放行保持期、重启退避这类一次性计时。
 
