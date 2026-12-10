@@ -13,6 +13,8 @@ enum Kind {
     Choice(&'static [&'static str]),
     Bool,
     AbsPath,
+    /// comma-separated Android package names, may be empty
+    PkgList,
 }
 
 struct KeyDef {
@@ -91,6 +93,17 @@ const KEYS: &[KeyDef] = &[
         help: "单次录音最长小时数（防止忘关），0=不限" },
     KeyDef { key: "PAUSE_ON_MIC_BLOCK", kind: Kind::Bool, default: "1", live: true,
         help: "Assistant 麦克风断流开启时拒绝开始，录音中则暂停、解除后自动继续" },
+    // ---- microphone cut-off (recctl mic on|off)
+    KeyDef { key: "MIC_CALL_APPS", kind: Kind::PkgList, default: "com.tencent.mm,com.tencent.mobileqq,com.tencent.tim", live: true,
+        help: "麦克风断流时，这些应用的网络通话自动放行（通话模式下录音才算；语音消息不放行）。逗号分隔，留空=只放行电话" },
+    KeyDef { key: "MIC_IME_APPS", kind: Kind::PkgList, default: "io.github.capsopasme.audioinput,org.fcitx.fcitx5.android", live: true,
+        help: "麦克风断流时，这些语音输入法开始录音即放行，停止 1 秒后恢复断流。逗号分隔，留空=不放行输入法" },
+    KeyDef { key: "MIC_IME_MAX_S", kind: Kind::Int(10, 1800), default: "180", live: true,
+        help: "语音输入单次连续放行最长秒数，超时后断开直到它停止录音" },
+    KeyDef { key: "MIC_DENY_APPS", kind: Kind::PkgList, default: "com.miui.voicetrigger,com.miui.voiceassist", live: true,
+        help: "麦克风断流期间禁止这些应用录音（AppOps，含语音唤醒后的录音），解除断流时恢复原状。逗号分隔" },
+    KeyDef { key: "MIC_TRIPWIRE", kind: Kind::Bool, default: "1", live: true,
+        help: "麦克风断流期间监视 codec 采集开关：每次有采集开始都再静音一次，并记录系统看不到的采集" },
     KeyDef { key: "NOTIFY", kind: Kind::Bool, default: "1", live: true,
         help: "状态变化时向 Assistant 推送广播" },
     KeyDef { key: "AUTOSTART", kind: Kind::Bool, default: "0", live: true,
@@ -156,6 +169,24 @@ fn validate(d: &KeyDef, raw: &str) -> Result<String, String> {
             "0" | "off" | "false" | "no" => Ok("0".into()),
             _ => Err(format!("{} 需要 0 或 1", d.key)),
         },
+        Kind::PkgList => {
+            let mut out: Vec<&str> = Vec::new();
+            for p in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let ok = p.contains('.')
+                    && p.len() <= 255
+                    && p.split('.').all(|seg| {
+                        !seg.is_empty()
+                            && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    });
+                if !ok {
+                    return Err(format!("{} 里的 {p} 不是包名", d.key));
+                }
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            Ok(out.join(","))
+        }
         Kind::AbsPath => {
             let p = v.trim_end_matches('/');
             if !p.starts_with('/')
@@ -314,6 +345,7 @@ impl Config {
                     Kind::Choice(o) => o.join("|"),
                     Kind::Bool => "0|1".into(),
                     Kind::AbsPath => "绝对路径".into(),
+                    Kind::PkgList => "包名,包名".into(),
                 };
                 format!(
                     "  {:<19} [{}] 默认 {}{}\n      {}\n",
@@ -372,6 +404,17 @@ mod tests {
             "/data/media/0/Rec"
         );
         assert_eq!(c.set("NOMEDIA", "off").unwrap(), "0");
+        assert_eq!(
+            c.set(
+                "MIC_CALL_APPS",
+                " com.tencent.mm , org.x_y.z,com.tencent.mm "
+            )
+            .unwrap(),
+            "com.tencent.mm,org.x_y.z"
+        );
+        assert_eq!(c.set("MIC_IME_APPS", "").unwrap(), "");
+        assert!(c.set("MIC_DENY_APPS", "com.x;rm -rf").is_err());
+        assert!(c.set("MIC_DENY_APPS", "nodot").is_err());
         assert!(c.set("NOPE", "1").is_err());
     }
 

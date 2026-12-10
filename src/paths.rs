@@ -44,9 +44,26 @@ pub fn config_file() -> PathBuf {
 pub fn log_file() -> PathBuf {
     data_dir().join("recctl.log")
 }
-/// Written by Assistant's PrivacyGuard while its microphone cut-off is on.
+/// Present while the microphone cut-off is on (`recctl mic on`). Read at daemon start, and by the
+/// recorder's guards (PAUSE_ON_MIC_BLOCK).
 pub fn mic_flag() -> PathBuf {
-    env_path("RECCTL_MIC_FLAG", "/data/adb/assistant/privacy/mic")
+    env_path("RECCTL_MIC_FLAG", "/data/adb/recctl/mic_shield")
+}
+/// Where Assistant kept the flag before recctl owned the cut-off (taken over once).
+pub fn mic_legacy_flag() -> PathBuf {
+    env_path("RECCTL_MIC_LEGACY", "/data/adb/assistant/privacy/mic")
+}
+
+/// The framework bridge, $MODDIR/lib/micbridge.dex next to the binary.
+pub fn bridge_dex() -> PathBuf {
+    if let Some(p) = std::env::var_os("RECCTL_BRIDGE_DEX") {
+        return PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| moddir().join("bin").join(MODID));
+    exe.parent()
+        .and_then(|d| d.parent())
+        .map(|d| d.join("lib").join("micbridge.dex"))
+        .unwrap_or_else(|| moddir().join("lib/micbridge.dex"))
 }
 
 /// $MODDIR/lib/libten_vad.so next to the binary ($MODDIR/bin/recctl).

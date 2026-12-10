@@ -77,6 +77,7 @@ extern "C" {
     fn setpriority(which: c_int, who: c_uint, prio: c_int) -> c_int;
     fn setsid() -> c_int;
     fn getuid() -> c_uint;
+    fn signal(sig: c_int, handler: usize) -> usize;
     fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
@@ -233,6 +234,20 @@ pub fn new_session() -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// The child starts with SIGPIPE ignored (std resets it to default before exec): the bridge then
+/// sees EPIPE on a closed stdout and cleans up (unmute) instead of being killed by the signal.
+pub fn ignore_sigpipe_on_exec(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    const SIGPIPE: c_int = 13;
+    const SIG_IGN: usize = 1;
+    unsafe {
+        cmd.pre_exec(|| {
+            signal(SIGPIPE, SIG_IGN);
+            Ok(())
+        });
     }
 }
 

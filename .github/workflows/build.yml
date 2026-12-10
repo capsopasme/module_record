@@ -75,13 +75,19 @@ jobs:
 
       - name: NDK
         run: |
-          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: rust
         run: |
           rustup toolchain install stable --profile minimal && rustup default stable
           rustup target add aarch64-linux-android
+
+      - name: java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - uses: actions/cache@v4
         with:
@@ -98,6 +104,9 @@ jobs:
           B=target/aarch64-linux-android/release/recctl
           file "$B"
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -dW "$B" | grep NEEDED
+          # the dex holds the bridge's entry point under the name recctl starts it by
+          file target/micbridge.dex
+          unzip -p dist/*.zip lib/micbridge.dex | strings | grep -q 'Lio/github/capsopasme/recctl/MicBridge;'
           unzip -l dist/*.zip
 
       # GitHub always wraps an artifact in a zip of its own. Uploading the module's files (not the

@@ -6,6 +6,7 @@
 - **TEN VAD 检测人声**：先用能量门控，再用迟滞双阈值，前后各留缓冲，保证句首、句尾和说话中间的停顿不被切掉。
 - **Opus 编码**：16 kHz 单声道 SILK，20 kbps，大约每小时人声 9 MB。
 - **时间戳索引**：每个 `.opus` 都有一个同名 `.jsonl`，记录每一段话的真实时间，方便交给 AI 转写和总结时引用“14:23 说了什么”。
+- **麦克风断流**：在 Audio HAL 层把麦克风采集清零，系统自带组件也听不到；外放不受影响。电话、微信/QQ 通话、语音输入法自动放行，结束后立即断开。
 
 目标机型是小米 13（fuxi / SM8550）· HyperOS 3（Android 16）· KernelSU Next，Android 12+ 的 arm64 设备理论上都能用。逐条设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -20,6 +21,7 @@
 - **不假装在录**：输入被系统静音（通话占用、麦克风断流）时，会立即标记 `silenced` 并推送状态；麦克风断开时自动退避重连。
 - **守卫**：电量低（且未充电）、存储不足、达到最长时长、模块被停用时自动停止；电池过热时自动暂停，降温后继续；Assistant 打开麦克风断流时自动暂停，解除后继续。
 - **状态可见**：KernelSU 管理器里本模块的描述行实时显示状态。状态变化时还会给 Assistant 发广播。
+- **麦克风断流**：Audio HAL 层静音 + AppOps 锁，详见下文「麦克风断流」。断流期间本模块的录音自动暂停。
 - **零系统修改**：`skip_mount`，不挂载 overlay，所有文件都在 `/data/adb`。
 
 ## 安装
@@ -71,6 +73,26 @@ recctl probe 10 --wav /sdcard/probe.wav
 - **唤醒次数**：`grep voluntary /proc/$P/task/*/status`，看一段时间内的增量（recorder 线程每秒约 1.6 次）。
 - **小核上的处理速度**：`taskset 7 recctl encode 某段16k单声道.wav /data/local/tmp/enc`，输出里的「× 实时」就是在 A510 上的实时倍数。
 
+## 麦克风断流
+
+HyperOS 关掉了 AOSP 的麦克风隐私开关（`config_supportsMicToggle=false`），`cmd sensor_privacy` 在小米 13 上什么都不做。这里改走 HAL 层：
+
+- **断开**：通过 AudioService 让 Audio HAL 静音麦克风。高通 HAL 会把每条正在采集的流（含通话上行）在 DSP 里置零，实测录到的是全 0。再用 AppOps 的 `OP_MUTE_MICROPHONE` 用户限制把静音锁住，任何应用（包括系统组件）都取消不了。外放、通知音、媒体播放完全不受影响。
+- **自动放行**：
+  - 电话接通（`MODE_IN_CALL`）时放行，挂断立即断开；响铃期间保持断开。
+  - 微信 / QQ / TIM 通话：通信模式下这些应用在录音时放行，挂断后 1.5 秒内断开。只发语音消息（不在通信模式）不放行。
+  - 语音输入法（audio_input、fcitx5）录音时放行，停止后 1 秒断开；连续听写最长 3 分钟（`MIC_IME_MAX_S`），之后保持断开，直到输入法停止录音再重新计时。
+  - 本模块自己的录音不放行，断流期间保持暂停。
+- **补漏**：
+  - MMAP（低延迟）录音流在静音之后才打开时，HAL 不会自动静音它。所以每出现一条新录音都会重新下发一次静音。
+  - 语音唤醒应用（默认小爱的 `com.miui.voicetrigger`、`com.miui.voiceassist`）断流期间禁止录音（AppOps），关闭断流时还原。
+  - USB 麦克风不经过高通 HAL，断流期间对正在用它录音的应用单独禁止录音。
+  - codec 绊线：订阅 ALSA 控件事件（只读）。如果 codec 采集通路打开了，Android 却看不到任何录音，就记一次警告。
+- **失败时放开**：辅助进程（`app_process` 运行的 `lib/micbridge.dex`，只在断流开启时存在）退出时会先取消静音；AppOps 锁跟着它的进程一起消失；60 秒内崩溃 3 次就停止尝试，并单独执行一次取消静音，状态显示「⚠ 未生效」。框架里不留任何持久状态，重启后自动复位。
+- **开关**：Assistant 的隐私磁贴，或 `recctl mic on|off`。状态保存在 `/data/adb/recctl/mic_shield`，重启后继续生效。开机时守护进程不等开机完成就启动，音频服务一出现就静音。
+
+自检：开启断流后执行 `recctl mic probe`，`muted` 应为 1；用任意录音应用录一段，应该是完全静音；`recctl log` 里会看到 `kept closed for …`。
+
 ## 命令
 
 | 命令 | 说明 |
@@ -80,6 +102,9 @@ recctl probe 10 --wav /sdcard/probe.wav
 | `recctl mark [备注]` | 在当前时间点打一个标记，写入 `.jsonl` |
 | `recctl status [--kv\|--json]` | 查看状态 |
 | `recctl recheck` | 立即重新检查守卫（麦克风断流、温度等） |
+| `recctl mic on` / `off` / `status` [`--kv`] | 开启、关闭、查看麦克风断流。`on` 等到真正静音后才返回 |
+| `recctl mic sync` / `probe` | 让辅助进程立刻重新上报状态 / 诊断：音频模式、HAL 静音状态、正在录音的应用 |
+| `recctl mic restore-appops` | 撤销断流改过的 AppOps（平时自动；卸载时用） |
 | `recctl config` / `config help` | 列出全部配置 / 查看每项的说明 |
 | `recctl get KEY` / `set KEY VALUE` | 读取、修改配置。守护进程运行时会即时同步 |
 | `recctl reload` | 重新载入手动编辑过的 `config.conf`（也可以向守护进程发 SIGHUP） |
@@ -117,7 +142,12 @@ recctl probe 10 --wav /sdcard/probe.wav
 | `MAX_TEMP_C` | 43 | 电池温度超过此值时暂停，降到 −3 °C 后继续（即时） |
 | `MIN_FREE_MB` | 500 | 剩余空间不足时停止（即时） |
 | `MAX_HOURS` | 12 | 单次录音最长小时数，0 = 不限（即时） |
-| `PAUSE_ON_MIC_BLOCK` | 1 | 跟随 Assistant 的麦克风断流（即时） |
+| `PAUSE_ON_MIC_BLOCK` | 1 | 麦克风断流期间暂停录音（即时） |
+| `MIC_CALL_APPS` | `com.tencent.mm,com.tencent.mobileqq,com.tencent.tim` | 通信模式下录音时放行的应用（即时） |
+| `MIC_IME_APPS` | `io.github.capsopasme.audioinput,org.fcitx.fcitx5.android` | 录音时放行的语音输入法（即时） |
+| `MIC_IME_MAX_S` | 180 | 输入法连续放行的最长秒数（即时） |
+| `MIC_DENY_APPS` | `com.miui.voicetrigger,com.miui.voiceassist` | 断流期间禁止录音的语音唤醒应用（即时） |
+| `MIC_TRIPWIRE` | 1 | codec 绊线（只读 ALSA 控件事件）（即时） |
 | `NOTIFY` | 1 | 状态变化时给 Assistant 发广播（即时） |
 | `AUTOSTART` | 0 | 开机后自动开始录音（会等首次解锁）（即时） |
 | `CPU` / `NICE` | `little` / 10 | 守护进程绑定的核、nice 值（`recctl restart` 后生效） |
@@ -159,7 +189,7 @@ recctl probe 10 --wav /sdcard/probe.wav
 **控制**：用 `su -c /data/adb/modules/recctl/bin/recctl <命令>`，根据退出码和输出判断结果。
 
 - 磁贴只发明确的 `start` / `stop`，不要发 `toggle`。`start` 失败时 stderr 里有原因，例如“麦克风已断流，请先在 Assistant 中恢复”。
-- PrivacyGuard 切换麦克风断流后调一次 `recctl recheck`，录音会立即暂停或恢复。它看的标志文件就是 PrivacyGuard 的 `/data/adb/assistant/privacy/mic`。
+- 麦克风断流：`recctl mic on --kv` / `mic off --kv`，返回的就是状态块（见下表 `mic*` 键）。`on` 成功表示 HAL 已经静音；失败时退出码 1、stderr 有原因。旧版 PrivacyGuard 的标志 `/data/adb/assistant/privacy/mic` 会在第一次启动时迁移过来并删除。
 - 读状态：`recctl status --kv`（格式和广播一样）或 `--json`。
 
 **状态推送**：只在状态变化时发：
@@ -193,6 +223,12 @@ cmd activity broadcast --user 0 -n io.github.capsopasme.assistant/.record.Record
 | `elapsed_s` | 已录时长（基于 CLOCK_BOOTTIME，含休眠时间） |
 | `speech_s` `segments` `files` `bytes` `marks` | 本次录音的累计值（推送时的快照，不会每秒推） |
 | `file` | 当前文件的路径（写入时磁盘上的文件名多一个 `.part`） |
+| `mic_proto` | 麦克风断流协议版本（1）。没有这个键说明模块版本过旧 |
+| `mic_shield` | 1 = 用户开启了断流 |
+| `mic` | `off` / `starting` / `closed`（已断开）/ `open`（放行中）/ `fail`（未生效） |
+| `mic_why` | 放行原因：`call` / `voip:<包名>` / `ime:<包名>` |
+| `mic_bridge` `mic_tripwire` `mic_warn` | 辅助进程状态 / 绊线是否在工作 / 给人看的提示 |
+| `mic_blocked_n` `mic_hidden_n` | 断流期间拦下的录音次数 / 绊线发现的“系统看不到的采集”次数 |
 | `out_dir` `vad` `preset` `xruns` `mic_blocked` `autostart` `version` `ts` | 其他 |
 
 ## 构建
@@ -203,10 +239,12 @@ scripts/build-opus.sh host                  # 主机测试用
 OPUS_LIB_DIR=$PWD/deps/opus/build-host cargo test --release
 python3 scripts/eval-vad.py target/release/recctl deps/ten-vad/testset   # 需要 RECCTL_TENVAD 和 libc++1
 
-ANDROID_NDK_HOME=… scripts/build-android.sh # NDK r28c → dist/recctl-v1.0.0.zip
+ANDROID_NDK_HOME=… ANDROID_SDK_ROOT=… scripts/build-android.sh # NDK r28c + SDK（platform、build-tools）→ dist/recctl-v1.1.0.zip
 ```
 
 GitHub Actions（`.github/workflows/build.yml`）会依次跑主机测试、TEN VAD 测试集准确率门槛和 ffmpeg 解码检查，然后构建 arm64 刷机包（检查 16 KB 页对齐）。推送 `v*` 标签时会自动发布 Release。
+
+麦克风断流的辅助进程（`bridge/`，Java，只用反射调用框架）由 `scripts/build-bridge.sh` 编译成 `micbridge.dex`。主机测试里用一个 Python 脚本模拟它（`RECCTL_BRIDGE_CMD`），完整走一遍“开启 → 来电放行 → 挂断 → 微信通话 → 输入法 → 辅助进程崩溃恢复 → 关闭”。
 
 不依赖任何第三方 Rust crate：libopus 静态链接，AAudio、TEN VAD、libbinder_ndk 都在运行时用 `dlopen` 加载，所以整个程序能在 Linux 主机上编译和测试。主机上用 WAV 代替麦克风：设置 `RECCTL_TEST_WAV`，`tests/daemon.rs` 就是这样做端到端测试的。
 
@@ -216,7 +254,9 @@ GitHub Actions（`.github/workflows/build.yml`）会依次跑主机测试、TEN 
 - 通话或其他高优先级录音会让本模块的输入变成全零：会记为 `silenced` 事件，对方释放麦克风后自动恢复。
 - 在管理器里停用或卸载模块后，正在进行的录音最迟 60 秒内停止，文件会正常收尾。
 - 每次开机后要先解锁一次屏幕，内部存储才可写。`AUTOSTART=1` 会自动等到解锁。
-- 卸载模块会删除 `/data/adb/recctl`（配置和日志），**保留录音文件**。
+- 卸载模块会删除 `/data/adb/recctl`（配置和日志），**保留录音文件**。断流改过的 AppOps 会在卸载后的那次开机完成时还原。
+- 麦克风断流管不到不经过 Audio HAL 的采集（例如直接打开 ALSA 设备的 root 进程）。绊线只能发现并记录这种情况，不能阻止。
+- 在管理器里停用（而不是卸载）模块后，断流随之失效；语音唤醒应用的录音禁止会保留到重新启用并关闭断流为止。
 
 ## 许可证
 
