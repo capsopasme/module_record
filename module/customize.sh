@@ -45,7 +45,9 @@ else
 fi
 
 if [ -S /dev/recctl/sock ]; then
-  ui_print "- 旧版守护进程仍在运行：重启后切换到新版本"
+  ui_print "- 旧版守护进程仍在运行：完整重启后切换到新版本"
+  ui_print "  （软重启不会结束它；不重启的话，在 Assistant 点一下麦克风断流"
+  ui_print "    或执行 recctl restart，空闲时会自动换成新版）"
 fi
 
 ui_print " "

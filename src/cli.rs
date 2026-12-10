@@ -108,6 +108,91 @@ fn ensure_daemon() -> bool {
     false
 }
 
+/// The version of the daemon that answers, from its ping reply (`recctl 1.1.0 proto=1 pid=…`).
+fn daemon_version() -> Option<String> {
+    match request("ping", Duration::from_secs(2)) {
+        Ok(Reply::Ok(b)) => b.split_whitespace().nth(1).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Waits until no process holds the daemon lock (an exiting daemon releases it a moment after
+/// its socket is gone): a daemon started earlier would only find the old one and quit.
+fn wait_lock_free(timeout: Duration) -> bool {
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths::lock_file())
+    else {
+        return true;
+    };
+    let t = Instant::now();
+    loop {
+        if f.try_lock().is_ok() {
+            let _ = f.unlock();
+            return true;
+        }
+        if t.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stops the daemon with "quit", which every version understands, and waits until it is gone.
+fn quit_daemon() -> Result<(), String> {
+    if let Ok(Reply::Err(e)) = request("quit", Duration::from_secs(25)) {
+        return Err(e);
+    }
+    let t = Instant::now();
+    while paths::sock().exists() && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if wait_lock_free(Duration::from_secs(10)) {
+        Ok(())
+    } else {
+        Err("旧守护进程 10 秒内没有退出".into())
+    }
+}
+
+/// The daemon that runs is the one this binary belongs to. After a module update without a full
+/// reboot (a soft reboot keeps root daemons running) the previous version still answers, and it
+/// does not know the newer commands: replace it while it is idle; a recording is not cut short.
+fn ensure_current_daemon() -> Result<(), String> {
+    let Some(v) = daemon_version() else {
+        return if ensure_daemon() {
+            Ok(())
+        } else {
+            Err("无法启动守护进程，详见 recctl log".into())
+        };
+    };
+    if v == paths::VERSION {
+        return Ok(());
+    }
+    let state = match request("status", Duration::from_secs(3)) {
+        Ok(Reply::Ok(b)) => b
+            .lines()
+            .find_map(|l| l.strip_prefix("state="))
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    if !state.is_empty() && state != "idle" {
+        return Err(format!(
+            "运行中的守护进程还是旧版 {v}（模块已是 {}），它正在录音：停止录音后再试，或重启手机",
+            paths::VERSION
+        ));
+    }
+    eprintln!("运行中的守护进程是旧版 {v}，换成 {}", paths::VERSION);
+    quit_daemon()?;
+    if ensure_daemon() {
+        Ok(())
+    } else {
+        Err("无法启动守护进程，详见 recctl log".into())
+    }
+}
+
 fn not_running() -> i32 {
     eprintln!("守护进程未运行（recctl daemon 或重启手机）");
     3
@@ -156,16 +241,27 @@ fn kv_to_json(kvs: &str) -> String {
 fn cmd_restart() -> i32 {
     if daemon_alive() {
         let supervised = match request("restart", Duration::from_secs(25)) {
+            Ok(Reply::Ok(body)) => body.contains("service.sh"),
+            // a daemon from before 1.1 has no "restart": quit it, the current one starts below
+            Ok(Reply::Err(e)) if e.starts_with("未知命令") => {
+                if let Err(e) = quit_daemon() {
+                    eprintln!("失败：{e}");
+                    return 1;
+                }
+                false
+            }
             Ok(Reply::Err(e)) => {
                 eprintln!("失败：{e}");
                 return 1;
             }
-            Ok(Reply::Ok(body)) => body.contains("service.sh"),
             Err(_) => false,
         };
         let t = Instant::now();
         while paths::sock().exists() && t.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if !supervised {
+            wait_lock_free(Duration::from_secs(10));
         }
         let t = Instant::now();
         while supervised && t.elapsed() < Duration::from_secs(10) {
@@ -205,16 +301,22 @@ fn cmd_mic(args: &[String]) -> i32 {
             0
         }
         "on" | "off" | "status" | "sync" => {
-            // on: start the daemon if it is not running (it applies the cut-off); off with no
-            // daemon: just drop the flag, nothing else is in effect
-            if sub == "off" && !daemon_alive() {
+            // on: start the daemon if it is not running (it applies the cut-off). off with no
+            // daemon, or with one from before 1.1 (which has no cut-off): just drop the flag,
+            // nothing else of it is in effect
+            let current = daemon_version().map(|v| v == paths::VERSION);
+            if sub == "off" && current != Some(true) {
                 let _ = std::fs::remove_file(paths::mic_flag());
                 let n = crate::mic::appops::restore_all_now();
                 if kv {
-                    // the keys Assistant reads, as the daemon would report them
-                    println!(
-                        "v={}\ndaemon=0\nmic_proto=1\nmic_shield=0\nmic=off",
-                        paths::PROTO
+                    // what the daemon reports, plus the cut-off keys an old one lacks
+                    let base = match request("status", Duration::from_secs(3)) {
+                        Ok(Reply::Ok(b)) => b,
+                        _ => format!("v={}\ndaemon=0\nstate=idle\n", paths::PROTO),
+                    };
+                    print!(
+                        "{base}mic_proto=1\nmic_shield=0\nmic=off\ncli={}\n",
+                        paths::VERSION
                     );
                 } else {
                     println!(
@@ -224,9 +326,11 @@ fn cmd_mic(args: &[String]) -> i32 {
                 }
                 return 0;
             }
-            if sub == "on" && !ensure_daemon() {
-                eprintln!("无法启动守护进程，详见 recctl log");
-                return 3;
+            if current == Some(false) || sub == "on" {
+                if let Err(e) = ensure_current_daemon() {
+                    eprintln!("失败：{e}");
+                    return 3;
+                }
             }
             match request(&format!("mic {sub}"), Duration::from_secs(20)) {
                 Ok(Reply::Ok(body)) => {
@@ -272,11 +376,12 @@ fn cmd_status(args: &[String]) -> i32 {
         }
         Err(_) => {
             let (cfg, _) = Config::load(&paths::config_file());
+            let flag = paths::mic_flag().exists() as i32;
             let kv = format!(
-                "v={}\ndaemon=0\nstate=idle\nout_dir={}\nmic_blocked={}\nversion={}\n",
+                "v={}\ndaemon=0\nstate=idle\nout_dir={}\nmic_blocked={flag}\nmic_proto=1\nmic_shield={flag}\nmic=off\nversion={}\ncli={}\n",
                 paths::PROTO,
                 cfg.text("OUT_DIR"),
-                paths::mic_flag().exists() as i32,
+                paths::VERSION,
                 paths::VERSION
             );
             match mode {
@@ -289,6 +394,9 @@ fn cmd_status(args: &[String]) -> i32 {
             return 3;
         }
     };
+    // the module's own version next to the daemon's: they differ while a daemon from before an
+    // update still runs (Assistant then offers to switch it over)
+    let body = format!("{body}cli={}\n", paths::VERSION);
     match mode {
         "--kv" => print!("{body}"),
         "--json" | "-j" => println!("{}", kv_to_json(&body)),
