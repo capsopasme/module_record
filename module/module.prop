@@ -1,6 +1,6 @@
 id=recctl
 name=RecCtl 低功耗录音 · 麦克风断流
-version=v1.1.0
-versionCode=10100
+version=v1.1.1
+versionCode=10101
 author=capsopasme
 description=⏹ 空闲 | 低功耗人声录音：AAudio 批量采集 · TEN VAD · Opus 16 kHz，只存人声并附时间戳索引

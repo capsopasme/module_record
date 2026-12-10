@@ -30,6 +30,7 @@
    - Releases：下载 `recctl-v*.zip`；
    - [Actions](../../actions)：某次运行的产物 `recctl-v*-flashable`，下载得到的 zip **本身就是刷机包**，直接安装，不要解压。
 2. 开机并**解锁一次屏幕**后（内部存储要解锁后才能写），守护进程就在后台待命了。
+   - 升级时请**完整重启**（长按电源键 → 重启）。软重启、重启系统界面都不会结束正在运行的 root 守护进程，旧版本会继续运行。没重启也没关系：`recctl restart`、`recctl mic on` 发现旧版守护进程空闲时会自动换成新版；它正在录音时只提示，不打断录音。
 3. 开始和停止录音，任选一种方式：
    - KernelSU 管理器 → 本模块 → 「执行」（切换开始/停止）
    - root shell：`/data/adb/modules/recctl/bin/recctl start`
@@ -239,7 +240,7 @@ scripts/build-opus.sh host                  # 主机测试用
 OPUS_LIB_DIR=$PWD/deps/opus/build-host cargo test --release
 python3 scripts/eval-vad.py target/release/recctl deps/ten-vad/testset   # 需要 RECCTL_TENVAD 和 libc++1
 
-ANDROID_NDK_HOME=… ANDROID_SDK_ROOT=… scripts/build-android.sh # NDK r28c + SDK（platform、build-tools）→ dist/recctl-v1.1.0.zip
+ANDROID_NDK_HOME=… ANDROID_SDK_ROOT=… scripts/build-android.sh # NDK r28c + SDK（platform、build-tools）→ dist/recctl-v1.1.1.zip
 ```
 
 GitHub Actions（`.github/workflows/build.yml`）会依次跑主机测试、TEN VAD 测试集准确率门槛和 ffmpeg 解码检查，然后构建 arm64 刷机包（检查 16 KB 页对齐）。推送 `v*` 标签时会自动发布 Release。

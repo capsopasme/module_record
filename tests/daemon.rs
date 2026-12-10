@@ -521,3 +521,114 @@ fn mic_gate_follows_calls() {
     e.ok(&["quit"]);
     let _ = d.wait();
 }
+
+/// A daemon from before 1.1, as it answers on the socket: ping, status, quit; anything newer is
+/// an unknown command. Holds the daemon lock like the real one.
+fn spawn_old_daemon(e: &Env, state: &str) -> Child {
+    let script = r#"
+import fcntl, os, socket, sys
+run, state = sys.argv[1], sys.argv[2]
+os.makedirs(run, mode=0o700, exist_ok=True)
+lock = open(os.path.join(run, "daemon.lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+path = os.path.join(run, "sock")
+if os.path.exists(path):
+    os.unlink(path)
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(path)
+srv.listen(4)
+while True:
+    c, _ = srv.accept()
+    cmd = c.makefile().readline().strip()
+    if cmd == "ping":
+        c.sendall(b"OK\nrecctl 1.0.0 proto=1 pid=%d\n" % os.getpid())
+    elif cmd == "status":
+        c.sendall(("OK\nv=1\ndaemon=1\nstate=%s\nversion=1.0.0\n" % state).encode())
+    elif cmd == "quit":
+        c.sendall("OK\n守护进程退出\n".encode())
+        c.close()
+        os.unlink(path)
+        sys.exit(0)
+    else:
+        c.sendall(("ERR 未知命令：%s\n" % cmd.split(" ")[0]).encode())
+    c.close()
+"#;
+    let child = Command::new("python3")
+        .args(["-c", script])
+        .arg(e.root.join("run"))
+        .arg(state)
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while !e.run(&["ping"]).status.success() {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "old daemon did not come up"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child
+}
+
+#[test]
+fn a_daemon_from_before_1_1_is_replaced() {
+    let e = Env::new("upgrade");
+
+    // recording: left alone, with a reason
+    let mut old = spawn_old_daemon(&e, "recording");
+    let o = e.run(&["mic", "on", "--kv"]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("正在录音"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(old.try_wait().unwrap().is_none());
+    // its status carries the module's version next to its own
+    let s = e.ok(&["status", "--kv"]);
+    assert!(
+        s.contains("version=1.0.0") && s.contains(&format!("cli={}", env!("CARGO_PKG_VERSION"))),
+        "{s}"
+    );
+    // off: nothing of the cut-off runs in an old daemon; the flag goes, the block says so
+    let s = e.ok(&["mic", "off", "--kv"]);
+    assert!(
+        s.contains("daemon=1") && s.contains("mic_shield=0") && s.contains("mic=off"),
+        "{s}"
+    );
+
+    // restart: an old daemon has no "restart"; it is quit and the current one started
+    let s = e.ok(&["restart"]);
+    assert!(s.contains("已重启"), "{s}");
+    assert!(old.wait().unwrap().success());
+    assert_eq!(e.kv("version"), env!("CARGO_PKG_VERSION"));
+    e.ok(&["quit"]);
+    assert!(wait_gone(&e));
+
+    // idle: mic on switches it over by itself and the cut-off goes on
+    let mut old = spawn_old_daemon(&e, "idle");
+    let o = e.run(&["mic", "on", "--kv"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out.contains("mic=closed"), "{out}");
+    assert!(old.wait().unwrap().success());
+    assert_eq!(e.kv("version"), env!("CARGO_PKG_VERSION"));
+    e.ok(&["mic", "off"]);
+    e.ok(&["quit"]);
+    assert!(wait_gone(&e));
+}
+
+fn wait_gone(e: &Env) -> bool {
+    let t = Instant::now();
+    while e.root.join("run/daemon.pid").exists() || e.root.join("run/sock").exists() {
+        if t.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
