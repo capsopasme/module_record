@@ -21,7 +21,13 @@ recctl — KernelSU Next 低功耗人声录音
   recctl pause | resume             暂停（关闭麦克风）/ 继续
   recctl mark [备注]                在当前时间点打标记（写入 .jsonl）
   recctl status [--kv|--json]       查看状态
-  recctl recheck                    立即重新检查守卫（Assistant 切换麦克风断流后调用）
+  recctl recheck                    立即重新检查守卫
+麦克风断流（系统麦克风静音，内置组件也听不到；外放不受影响）
+  recctl mic on | off [--kv]        开启 / 解除（等到 HAL 确认静音才返回）
+  recctl mic status [--kv]          当前状态：已断开 / 放行中（电话·网络通话·语音输入）
+  recctl mic probe                  诊断：框架看到的音频模式、HAL 静音状态、正在录音的应用
+  recctl mic restore-appops         撤销断流对应用 AppOps 的改动（卸载用，平时自动）
+  放行名单与选项见 recctl config help 中的 MIC_* 项
 配置
   recctl config                     列出全部配置
   recctl config help                配置项说明
@@ -145,15 +151,29 @@ fn kv_to_json(kvs: &str) -> String {
 }
 
 /// Stops recording, restarts the daemon (picks up CPU / NICE and a new binary after upgrade).
+/// Under service.sh the daemon exits with 75 and is started again at once; a daemon that was
+/// started by hand is started again here.
 fn cmd_restart() -> i32 {
     if daemon_alive() {
-        if let Ok(Reply::Err(e)) = request("quit", Duration::from_secs(25)) {
-            eprintln!("失败：{e}");
-            return 1;
+        let supervised = match request("restart", Duration::from_secs(25)) {
+            Ok(Reply::Err(e)) => {
+                eprintln!("失败：{e}");
+                return 1;
+            }
+            Ok(Reply::Ok(body)) => body.contains("service.sh"),
+            Err(_) => false,
+        };
+        let t = Instant::now();
+        while paths::sock().exists() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let t = Instant::now();
-        while paths::sock().exists() && t.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(50));
+        while supervised && t.elapsed() < Duration::from_secs(10) {
+            if daemon_alive() {
+                println!("守护进程已重启");
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
     if ensure_daemon() {
@@ -162,6 +182,83 @@ fn cmd_restart() -> i32 {
     } else {
         eprintln!("无法启动守护进程，详见 recctl log");
         1
+    }
+}
+
+fn cmd_mic(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let kv = args.iter().any(|a| a == "--kv");
+    match sub {
+        "probe" => match crate::mic::bridge::probe() {
+            Ok(s) => {
+                print!("{s}");
+                0
+            }
+            Err(e) => {
+                eprintln!("失败：{e}");
+                1
+            }
+        },
+        "restore-appops" => {
+            let n = crate::mic::appops::restore_all_now();
+            println!("已恢复 {n} 项 AppOps");
+            0
+        }
+        "on" | "off" | "status" | "sync" => {
+            // on: start the daemon if it is not running (it applies the cut-off); off with no
+            // daemon: just drop the flag, nothing else is in effect
+            if sub == "off" && !daemon_alive() {
+                let _ = std::fs::remove_file(paths::mic_flag());
+                let n = crate::mic::appops::restore_all_now();
+                if kv {
+                    // the keys Assistant reads, as the daemon would report them
+                    println!(
+                        "v={}\ndaemon=0\nmic_proto=1\nmic_shield=0\nmic=off",
+                        paths::PROTO
+                    );
+                } else {
+                    println!(
+                        "麦克风断流：关闭（守护进程未运行{}）",
+                        if n > 0 { "，已恢复 AppOps" } else { "" }
+                    );
+                }
+                return 0;
+            }
+            if sub == "on" && !ensure_daemon() {
+                eprintln!("无法启动守护进程，详见 recctl log");
+                return 3;
+            }
+            match request(&format!("mic {sub}"), Duration::from_secs(20)) {
+                Ok(Reply::Ok(body)) => {
+                    if kv {
+                        print!("{body}");
+                    } else {
+                        let d = daemon::describe_kv(&body);
+                        match d.lines().find(|l| l.starts_with("麦克风断流")) {
+                            Some(_) => {
+                                for l in d
+                                    .lines()
+                                    .filter(|l| l.contains("麦克风断流") || l.starts_with('⚠'))
+                                {
+                                    println!("{l}");
+                                }
+                            }
+                            None => println!("麦克风断流：关闭"),
+                        }
+                    }
+                    0
+                }
+                Ok(Reply::Err(e)) => {
+                    eprintln!("失败：{e}");
+                    1
+                }
+                Err(_) => not_running(),
+            }
+        }
+        other => {
+            eprintln!("用法：recctl mic on|off|status|sync [--kv] | probe | restore-appops（不认识 {other}）");
+            2
+        }
     }
 }
 
@@ -622,6 +719,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "ping" => control("ping", Duration::from_secs(2), false),
         "recheck" => control("recheck", Duration::from_secs(5), false),
         "restart" => cmd_restart(),
+        "mic" => cmd_mic(rest),
         "status" => cmd_status(rest),
         "get" | "set" | "config" => cmd_config(cmd, rest),
         "list" => cmd_list(rest),

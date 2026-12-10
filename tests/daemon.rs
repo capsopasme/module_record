@@ -23,6 +23,7 @@ impl Env {
         )
         .unwrap();
         write_wav(&root.join("in.wav"));
+        write_fake_bridge(&root);
         let out = root.join("out");
         std::fs::write(
             root.join("data/config.conf"),
@@ -42,6 +43,11 @@ impl Env {
             .env("RECCTL_DATA_DIR", self.root.join("data"))
             .env("RECCTL_RUN_DIR", self.root.join("run"))
             .env("RECCTL_MIC_FLAG", self.root.join("micflag"))
+            .env("RECCTL_MIC_LEGACY", self.root.join("legacy-mic"))
+            .env("RECCTL_BRIDGE_CMD", self.root.join("fakebridge.py"))
+            .env("RECCTL_PACKAGES_LIST", self.root.join("packages.list"))
+            .env("RECCTL_USER_DE", self.root.join("user_de"))
+            .env("RECCTL_SND_DIR", self.root.join("nosnd"))
             .env("RECCTL_TENVAD", self.root.join("none.so"))
             .env("RECCTL_TEST_WAV", self.root.join("in.wav"))
             .env("RECCTL_TEST_SPEED", "10");
@@ -123,6 +129,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // a failed assertion must not leave a daemon (and its bridge) running
+        if let Ok(pid) = std::fs::read_to_string(self.root.join("run/daemon.pid")) {
+            let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -298,4 +308,216 @@ fn sigterm_finalizes_and_cli_respawns_daemon() {
     let _ = d.wait();
     assert_eq!(e.kv("state"), "idle");
     e.ok(&["quit"]);
+}
+
+/// Stands in for the Java bridge: speaks the same line protocol, logs every action it receives
+/// to bridge.log, and takes scripted framework changes (audio mode, recordings, crash) from the
+/// FIFO bridge.ctl.
+fn write_fake_bridge(root: &Path) {
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, select, sys
+root = {root:?}
+log = open(os.path.join(root, "bridge.log"), "a", buffering=1)
+fifo = os.path.join(root, "bridge.ctl")
+if not os.path.exists(fifo):
+    os.mkfifo(fifo)
+rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+keep = os.open(fifo, os.O_WRONLY)
+mode, muted, recs = 0, 0, ""
+def st():
+    print("st %d %d %s" % (mode, muted, recs), flush=True)
+log.write("START\n")
+print("ready sdk=0 mode_cb=1", flush=True)
+st()
+def command(line):
+    global muted
+    log.write(line + "\n")
+    if line in ("mute 1", "mute 0"):
+        muted = int(line[-1])
+        print("muted %s %d" % (line[-1], muted), flush=True)
+        st()
+    elif line.startswith("lock "):
+        print("locked " + line[-1], flush=True)
+    elif line == "sync":
+        st()
+buf = b""
+inbuf = b""
+while True:
+    r, _, _ = select.select([0, rfd], [], [])
+    if 0 in r:
+        data = os.read(0, 4096)
+        if not data:
+            log.write("EOF\n")
+            sys.exit(0)
+        inbuf += data
+        while b"\n" in inbuf:
+            l, inbuf = inbuf.split(b"\n", 1)
+            command(l.decode().strip())
+    if rfd in r:
+        buf += os.read(rfd, 4096)
+        while b"\n" in buf:
+            l, buf = buf.split(b"\n", 1)
+            l = l.decode().strip()
+            if l == "die":
+                log.write("DIE\n")
+                os._exit(1)
+            k, _, v = l.partition(" ")
+            if k == "mode":
+                mode = int(v)
+            elif k == "recs":
+                recs = v
+            st()
+"#,
+        root = root.to_string_lossy()
+    );
+    let p = root.join("fakebridge.py");
+    std::fs::write(&p, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.join("packages.list"),
+        "com.tencent.mm 10123 0 /data/user/0/com.tencent.mm default 3002 0 1\n\
+         io.github.capsopasme.audioinput 10321 0 /data/user/0/x default 3002 0 1\n\
+         com.example.spy 10500 0 /data/user/0/y default 3002 0 1\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("user_de/0")).unwrap();
+}
+
+impl Env {
+    fn ctl(&self, line: &str) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.root.join("bridge.ctl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    fn bridge_log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("bridge.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// The bridge log ends with `tail` (the bridge writes asynchronously to our reads).
+    fn wait_log_tail(&self, tail: &[&str]) {
+        let t = Instant::now();
+        loop {
+            let log = self.bridge_log();
+            if log.len() >= tail.len() && log[log.len() - tail.len()..] == *tail {
+                return;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(8),
+                "bridge log does not end with {tail:?}: {log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_kv(&self, key: &str, want: &str) {
+        let t = Instant::now();
+        loop {
+            let v = self.kv(key);
+            if v == want {
+                return;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(8),
+                "{key}={v:?}, expected {want:?}; bridge log: {:?}",
+                self.bridge_log()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+#[test]
+fn mic_gate_follows_calls() {
+    let e = Env::new("micgate");
+    let mut d = e.daemon();
+    assert_eq!(e.kv("mic"), "off");
+    assert_eq!(e.kv("mic_proto"), "1");
+
+    // on: returns once the (fake) HAL reports muted
+    let s = e.ok(&["mic", "on", "--kv"]);
+    assert!(s.contains("mic=closed"), "{s}");
+    assert!(e.root.join("micflag").exists());
+    e.wait_log_tail(&["START", "mute 1", "lock 1"]);
+    e.wait_prop("麦克风已断流");
+
+    // a phone call opens it (unlock first, then unmute); hanging up closes it at once
+    e.ctl("mode 1");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(e.kv("mic"), "closed"); // ringing stays closed
+    e.ctl("mode 2");
+    e.wait_kv("mic", "open");
+    assert_eq!(e.kv("mic_why"), "call");
+    e.wait_log_tail(&["lock 0", "mute 0"]);
+    e.ctl("mode 0");
+    e.wait_kv("mic", "closed");
+
+    // WeChat voice message (NORMAL mode) stays closed and is counted; a WeChat call opens
+    e.ctl("recs 10123,1,0,15,7,com.tencent.mm");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.kv("mic"), "closed");
+    assert_eq!(e.kv("mic_blocked_n"), "1");
+    e.ctl("mode 3");
+    e.ctl("recs 10123,7,0,7,8,com.tencent.mm");
+    e.wait_kv("mic", "open");
+    assert_eq!(e.kv("mic_why"), "voip:com.tencent.mm");
+    e.ctl("mode 0");
+    e.ctl("recs ");
+    e.wait_kv("mic", "closed");
+
+    // another app recording while closed: re-muted, counted
+    let before = e.bridge_log().len();
+    e.ctl("recs 10500,1,0,15,9,com.example.spy");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.kv("mic"), "closed");
+    assert_eq!(e.kv("mic_blocked_n"), "2");
+    let t = Instant::now();
+    while !e.bridge_log()[before..].contains(&"mute 1".to_string()) {
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", e.bridge_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // the voice input method gets a window while it records
+    e.ctl("recs 10321,6,0,15,10,io.github.capsopasme.audioinput");
+    e.wait_kv("mic", "open");
+    assert_eq!(e.kv("mic_why"), "ime:io.github.capsopasme.audioinput");
+    e.ctl("recs ");
+    e.wait_kv("mic", "closed"); // after the 1 s hold
+
+    // bridge crash: restarted and closed again; nothing else to do
+    e.ctl("die");
+    std::thread::sleep(Duration::from_millis(300));
+    e.wait_kv("mic", "closed");
+    assert_eq!(e.bridge_log().iter().filter(|l| *l == "START").count(), 2);
+
+    // off: unlock, unmute, the bridge sees EOF; flag gone
+    let s = e.ok(&["mic", "off", "--kv"]);
+    assert!(s.contains("mic=off"), "{s}");
+    assert!(!e.root.join("micflag").exists());
+    e.wait_log_tail(&["lock 0", "mute 0", "EOF"]);
+
+    // on survives a daemon restart (flag), and daemon exit releases the microphone
+    e.ok(&["mic", "on"]);
+    e.ok(&["quit"]);
+    let t = Instant::now();
+    while d.try_wait().unwrap().is_none() {
+        assert!(t.elapsed() < Duration::from_secs(10), "daemon did not exit");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    e.wait_log_tail(&["EOF"]);
+    assert!(e.root.join("micflag").exists());
+    let mut d = e.daemon();
+    e.wait_kv("mic", "closed");
+    e.ok(&["mic", "off"]);
+    e.ok(&["quit"]);
+    let _ = d.wait();
 }

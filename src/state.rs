@@ -25,6 +25,38 @@ impl RecState {
     }
 }
 
+/// The microphone cut-off as the mic thread last published it (see mic/mod.rs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MicView {
+    /// the cut-off is wanted (flag file present)
+    pub shield: bool,
+    /// off | starting | closed | open | fail
+    pub state: &'static str,
+    /// open: call | voip:<pkg> | ime:<pkg>; fail: why
+    pub why: String,
+    /// the framework bridge runs and is ready
+    pub bridge: bool,
+    pub warn: String,
+    pub tripwire: bool,
+    /// recordings kept closed since the cut-off went on (counter: not pushed by itself)
+    pub blocked: u32,
+    /// codec captures with no recording visible to Android (counter)
+    pub hidden: u32,
+}
+
+impl MicView {
+    fn signature(&self) -> (bool, &'static str, String, bool, String, bool) {
+        (
+            self.shield,
+            self.state,
+            self.why.clone(),
+            self.bridge,
+            self.warn.clone(),
+            self.tripwire,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub state: RecState,
@@ -47,12 +79,28 @@ pub struct Status {
     pub preset: String,
     pub stream: String,
     pub xruns: i32,
+    pub mic: MicView,
 }
 
 impl Status {
     /// Fields whose change is pushed to Assistant / module.prop (never counters).
-    fn signature(&self) -> (RecState, &'static str, String, String) {
-        (self.state, self.sub, self.reason.clone(), self.warn.clone())
+    #[allow(clippy::type_complexity)]
+    fn signature(
+        &self,
+    ) -> (
+        RecState,
+        &'static str,
+        String,
+        String,
+        (bool, &'static str, String, bool, String, bool),
+    ) {
+        (
+            self.state,
+            self.sub,
+            self.reason.clone(),
+            self.warn.clone(),
+            self.mic.signature(),
+        )
     }
 }
 

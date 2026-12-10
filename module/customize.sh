@@ -20,6 +20,7 @@ fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/bin/recctl" 0 0 0755
+[ -f "$MODPATH/lib/micbridge.dex" ] || abort "! 安装包缺少 lib/micbridge.dex"
 for s in service.sh action.sh uninstall.sh; do
   [ -f "$MODPATH/$s" ] && set_perm "$MODPATH/$s" 0 0 0755
 done
@@ -50,6 +51,9 @@ fi
 ui_print " "
 ui_print "  用法（root shell）："
 ui_print "    /data/adb/modules/recctl/bin/recctl start | stop | status"
+ui_print "    /data/adb/modules/recctl/bin/recctl mic on | off | status   （麦克风断流）"
 ui_print "  KernelSU 管理器里本模块的「执行」按钮 = 开始/停止"
+ui_print "  麦克风断流：Assistant 的「隐私」磁贴，或上面的 mic 命令；"
+ui_print "    通话、微信/QQ 通话、语音输入法自动放行"
 ui_print "  录音保存在 /sdcard/Recordings/RecCtl/日期/"
 ui_print "  重启后生效"

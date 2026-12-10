@@ -61,8 +61,30 @@ fn deliver(moddir: &Path, n: &Note) {
     }
 }
 
-/// One line for the KernelSU manager.
+/// "call" → "通话", "voip:com.tencent.mm" → "网络通话 com.tencent.mm", "ime:x" → "语音输入 x".
+pub fn mic_why_text(why: &str) -> String {
+    match why.split_once(':') {
+        _ if why == "call" => "通话".into(),
+        Some(("voip", p)) => format!("网络通话 {p}"),
+        Some(("ime", p)) => format!("语音输入 {p}"),
+        _ => why.to_string(),
+    }
+}
+
+/// One line for the KernelSU manager: the cut-off (when on), then the recorder.
 pub fn describe(s: &Status) -> String {
+    let rec = describe_rec(s);
+    let mic = match s.mic.state {
+        _ if !s.mic.shield => return rec,
+        "closed" => "🛡 麦克风已断流".to_string(),
+        "open" => format!("🎙 麦克风放行（{}）", mic_why_text(&s.mic.why)),
+        "fail" => "⚠️ 麦克风断流未生效".to_string(),
+        _ => "🛡 麦克风断流启动中".to_string(),
+    };
+    format!("{mic} · {rec}")
+}
+
+fn describe_rec(s: &Status) -> String {
     let reason = reason_text(&s.reason);
     match s.state {
         RecState::Recording if s.sub == "silenced" => {

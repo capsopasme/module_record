@@ -10,6 +10,7 @@ mod config;
 mod daemon;
 mod json;
 mod log;
+mod mic;
 mod notify;
 mod paths;
 mod pipeline;

@@ -120,7 +120,9 @@
 recctl daemon（root，绑小核，nice 10）
 ├─ 主线程   poll(/dev/recctl/sock, signalfd, -1)：命令一问一答；SIGTERM 刷盘退出，SIGHUP 重载配置
 ├─ recorder 每次录音一个线程：唤醒 → 读空 AAudio → 门控/VAD/迟滞 → Opus → Ogg 缓冲 → 守卫 → 休眠
-└─ notify   状态变化时：改 module.prop 描述 + cmd activity broadcast（3 s 超时）
+├─ notify   状态变化时：改 module.prop 描述 + cmd activity broadcast（3 s 超时）
+└─ mic      麦克风断流：poll(辅助进程输出, ALSA 控件事件, 控制命令)；策略、静音、AppOps
+     └─ micbridge（app_process，只在断流开启时存在）：框架回调 → 状态行；mute / lock 命令
 ```
 
 ```
@@ -134,6 +136,9 @@ src/
   storage.rs              文件轮转、.jsonl、权限、恢复、清理
   config.rs               白名单配置（类型、范围、哪些可以即时生效）
   notify.rs power.rs      状态推送；小核、nice、oom、cgroup
+  mic/                    麦克风断流：mod（工作线程）policy（放行判定，纯函数）bridge（辅助进程与协议）
+                          appops（快照与还原）tripwire（ALSA 控件事件）pkgs（packages.list）
+bridge/                   micbridge.dex 的 Java 源码
   sys.rs log.rs json.rs timefmt.rs wav.rs   手写 FFI 和小工具（不依赖任何第三方 crate）
 ```
 
@@ -152,3 +157,70 @@ idle ──start──▶ starting ──流打开──▶ recording ◀──r
 - 空闲时：一个阻塞在 `poll` 里的进程，没有任何定时器。
 - 录音时：守护进程每 600 ms 醒一次（约 1.6 次/秒），一次处理完再睡。静音时绝大多数 hop 在门控阶段就跳过了推理，也不调用编码器。磁盘大约每分钟写一次，静音时不写。
 - 剩下的功耗来自 audioserver 和 HAL 自身的采集周期，以及麦克风和 DSP 链路。这部分只能靠 `PRESET` 的选择来影响，用 Phase 0 的方法实测比较。
+
+---
+
+## 三、麦克风断流（v1.1）
+
+### 为什么原来的断流没有生效
+
+Assistant 原来用 `cmd sensor_privacy` 打开 AOSP 的麦克风隐私开关。HyperOS 3 在小米 13 上把 `config_supportsMicToggle` 设成了 false，这个开关在框架里直接是空操作：系统组件和应用都照常能录。
+
+### 选定的做法：HAL 静音 + AppOps 锁 + 事件联动
+
+| 层 | 做什么 | 依据（Phase 0 实测 / 源码） |
+|---|---|---|
+| 静音 | `AudioService.setMicrophoneMute(true)` → `AudioFlinger::setMicMute`（所有硬件设备）→ 高通 HAL `AudioDevice::SetMicMute`：通话上行和每条采集流都在 DSP 里打 `MUTE_TAG` | 断流时录到的是精确的 0，不是“很小的声音” |
+| 锁 | `IAppOpsService.setUserRestriction(OP_MUTE_MICROPHONE, true, token, USER_ALL)` | 锁住期间，谁调用 `setMicrophoneMute(false)` 都没用，包括 Telecom 和系统组件。token 是辅助进程持有的 Binder，进程一死，限制自动解除 |
+| 补 MMAP | 每出现一条新录音（以及 codec 绊线触发时），重新下发一次 `mute 1` | 高通 HAL 的 `StreamInPrimary::Start()` 在 MMAP 路径上不应用 `mute_`；重新下发会经 `pal_stream_handle_` 静音正在运行的流 |
+| 放行 | 先解锁再取消静音；断开时先静音再加锁 | 顺序反了会被自己的锁挡住 |
+| 唤醒词 | 断流期间把语音唤醒应用的 `RECORD_AUDIO` / `RECORD_AUDIO_HOTWORD` 设为 ignore（只改 package mode，改前写快照） | SoundTrigger 走的是独立的 DSP 通路。用户从不用小爱唤醒，所以直接禁止，比去管 SoundTrigger HAL 简单可靠 |
+| USB 麦克风 | 用 USB 输入设备录音的应用，断流期间单独设 `RECORD_AUDIO` ignore | USB 音频 HAL 没有 mic mute |
+| 绊线 | 订阅 `/dev/snd/controlC*` 的控件事件，只看 `TX_AIF*/VA_AIF*_CAP Mixer …` 和 `AMIC*_MIXER Switch` | tinymix 实测录音时这几个控件变为 On。只读，不改任何控件 |
+
+**不做内核模块。** 内核层清零（ALSA/ASoC hook）在 LKM 模式下要跟着内核版本走，崩了就是整机重启，违背“极致稳定”。上面这套用的都是框架和 HAL 的正式接口，失败时最坏的结果是“没断开”，而不是“手机出问题”。
+
+**放行策略：**
+
+- 电话：`MODE_IN_CALL` / `MODE_CALL_REDIRECT` 放行；`MODE_RINGTONE`、`MODE_CALL_SCREENING` 保持断开。挂断（模式回到 NORMAL）立即断开。
+- 网络通话：`MODE_IN_COMMUNICATION` / `MODE_COMMUNICATION_REDIRECT`，并且白名单应用正在录音（没被系统 silenced）才放行。录音停止后保持 1.5 s（通话中切换路由会短暂停掉再开），模式回到 NORMAL 立即断开。
+- 语音输入法：白名单输入法录音时放行，停止后保持 1 s；一次连续听写最多 `MIC_IME_MAX_S` 秒，超过后保持断开，直到它停止录音。输入法在 `onWindowHidden` 时就停录，收起键盘麦克风就断开。audio_input 不需要改代码：放行在几十毫秒内完成，开头最多丢掉一两帧。
+- 本模块的录音：不放行。断流的意思就是“现在谁都别听”。
+- 应用匹配用 appId（`uid % 100000`），分身（user 999）和其他用户里的同一个应用都能匹配。
+
+**为什么守护进程写进 recctl。** recctl 本来就是常驻 root 进程，有 socket、状态推送和日志，只是在主线程之外多一个 `mic` 线程：阻塞在 `poll()` 里，等辅助进程的输出、ALSA 控件事件和控制命令，没有周期定时器。只有放行保持期、重启退避这类一次性计时。
+
+**为什么还要一个 Java 辅助进程。** 录音配置回调（`IRecordingConfigDispatcher`）、音频模式回调（`IAudioModeDispatcher`）和 AppOps 用户限制都只在 Java 框架里。辅助进程用 `app_process` 运行 `lib/micbridge.dex`，**只在断流开启时存在**（一个最小的 Java 进程，平时阻塞在 binder 驱动里；内存占用请实机用 `dumpsys meminfo recctl_mic` 确认）。它不做决策，只做三件事：上报状态（模式、HAL 静音状态、当前录音列表）、执行 `mute` / `lock` 命令、在退出时善后。回调用原始 `Binder` 对象接收（`attachInterface(null, descriptor)` 再经 `Stub.asInterface` 包装），任何一次回调都只触发一次完整的状态重读，不依赖回调参数的格式，所以框架小版本变动不影响它。
+
+协议是按行的文本：
+
+```
+→ mute 0|1   lock 0|1   sync   quit
+← ready sdk=… mode_cb=… op=…
+← st <mode> <hal_muted> <uid,source,silenced,device,session,pkg>…
+← muted <请求值> <HAL 结果>   （mute 命令的回执；状态行和回执由同一把锁串行化）
+← locked 0|1  /  locked err …
+← log …  /  err …
+```
+
+`muted` 回执用来区分“命令之前采样的旧状态”和“命令之后 HAL 真的没静音”：有未回执的 mute 命令时，状态行里的静音位不用于判断；HAL 连续 3 次回报未静音才告警。
+
+### 失败时放开（fail-open）
+
+| 情况 | 结果 |
+|---|---|
+| recctl 退出或崩溃 | 辅助进程的 stdin 读到 EOF / stdout 写入 EPIPE（启动时忽略 SIGPIPE）→ 解锁、取消静音、退出 |
+| 辅助进程崩溃 | AppOps 锁随进程消失。1 s、3 s 后重启；60 s 内 3 次就进入 `fail`，并启动一次性进程执行取消静音 |
+| 辅助进程卡死 | 关闭时等 3 s，杀掉后同样执行一次性取消静音 |
+| 关闭断流 | 解锁 → 取消静音 → 还原 AppOps 快照 |
+| 重启手机 | 框架里的 FromApi 静音和用户限制都不持久，自动复位；断流开关在 `/data/adb/recctl/mic_shield`，守护进程启动后重新生效 |
+| 卸载模块 | 按快照还原 AppOps（系统未启动时写一个一次性的 `service.d` 脚本，开机完成后执行并自删） |
+
+`service.sh` 现在是一个守护循环：`recctl daemon` 返回 0（quit）就结束，返回 75（`recctl restart`）立即重启，其他退出码 2 s 后重启，启动后 60 s 内连续崩溃 3 次就放弃。它不再等 `sys.boot_completed`：断流开启时，音频服务一注册就会静音，比应用和语音服务启动更早。录音本身仍然等开机完成和存储解锁。
+
+### 功耗
+
+- 断流关闭：没有辅助进程，`mic` 线程阻塞在 `poll()`，和以前一样零唤醒。
+- 断流开启、没人录音：辅助进程和 `mic` 线程都阻塞着。HAL 静音本身不打开任何采集通路，不增加 DSP 负载。
+- 有应用试图录音：每次录音开始/结束各一次回调和一行状态，毫秒级处理。
+- 绊线：ALSA 控件事件只在通路切换时产生，平时没有。

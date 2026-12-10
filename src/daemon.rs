@@ -10,7 +10,7 @@ use crate::notify::{Note, Notifier};
 use crate::state::{lock, RecState, Shared, Status};
 use crate::sys::{self, PollFd, POLLIN};
 use crate::timefmt::{hms, iso, now_ms};
-use crate::{paths, power, recorder};
+use crate::{mic, paths, power, recorder};
 use std::fs::{OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -69,6 +69,24 @@ pub fn status_kv(s: &Status, cfg: &Config) -> String {
     kv(&mut o, "preset", &s.preset);
     kv(&mut o, "xruns", s.xruns);
     kv(&mut o, "mic_blocked", paths::mic_flag().exists() as i32);
+    // microphone cut-off (mic gate); mic_proto marks a recctl that has it
+    kv(&mut o, "mic_proto", 1);
+    kv(&mut o, "mic_shield", s.mic.shield as i32);
+    kv(
+        &mut o,
+        "mic",
+        if s.mic.state.is_empty() {
+            "off"
+        } else {
+            s.mic.state
+        },
+    );
+    kv(&mut o, "mic_why", &s.mic.why);
+    kv(&mut o, "mic_bridge", s.mic.bridge as i32);
+    kv(&mut o, "mic_tripwire", s.mic.tripwire as i32);
+    kv(&mut o, "mic_warn", &s.mic.warn);
+    kv(&mut o, "mic_blocked_n", s.mic.blocked);
+    kv(&mut o, "mic_hidden_n", s.mic.hidden);
     kv(&mut o, "autostart", cfg.flag("AUTOSTART") as i32);
     kv(&mut o, "version", paths::VERSION);
     kv(&mut o, "ts", now_ms());
@@ -78,7 +96,10 @@ pub fn status_kv(s: &Status, cfg: &Config) -> String {
 struct Daemon {
     sh: Arc<Shared>,
     rec: Option<JoinHandle<()>>,
+    mic: Option<mic::Gate>,
     quit: bool,
+    /// exit code: 0 = quit, 75 = restart (service.sh starts a new daemon at once)
+    exit_code: i32,
     autostart: Option<Instant>,
     autostart_logged: bool,
 }
@@ -124,6 +145,7 @@ impl Daemon {
                 state: RecState::Starting,
                 started_ms: now_ms(),
                 started_boot_ms: sys::boottime_ms(),
+                mic: s.mic.clone(),
                 ..Status::default()
             }
         });
@@ -183,7 +205,7 @@ impl Daemon {
             RecState::Paused => {
                 let cfg = self.sh.config();
                 if cfg.flag("PAUSE_ON_MIC_BLOCK") && paths::mic_flag().exists() {
-                    return Err("麦克风已断流，请先在 Assistant 中恢复".into());
+                    return Err("麦克风断流已开启，请先解除（recctl mic off 或 Assistant）".into());
                 }
                 self.sh.send_ctl(|c| c.resume = true);
                 self.wait_for(Duration::from_secs(5), |s| s.state != RecState::Paused);
@@ -213,6 +235,11 @@ impl Daemon {
             .map_err(|e| format!("保存配置失败：{e}"))?;
         *lock(&self.sh.cfg) = cfg;
         crate::info!("config: {key}={v}");
+        if key.starts_with("MIC_") {
+            if let Some(m) = &self.mic {
+                m.reload();
+            }
+        }
         let busy = self.sh.snapshot().state != RecState::Idle;
         let note = if key == "CPU" || key == "NICE" {
             "（重启守护进程后生效）"
@@ -231,12 +258,39 @@ impl Daemon {
         }
         *lock(&self.sh.cfg) = cfg;
         crate::info!("config reloaded");
+        if let Some(m) = &self.mic {
+            m.reload();
+        }
         let mut out = String::from("已重新载入配置\n");
         for w in warns {
             out.push_str(&w);
             out.push('\n');
         }
         out
+    }
+
+    /// `mic on|off|status|sync`: the microphone cut-off. on/off wait until it has taken effect
+    /// (mute confirmed by the HAL) or failed, at most 15 s, then reply with the status block.
+    fn mic(&mut self, arg: &str) -> Result<String, String> {
+        let m = self.mic.as_ref().ok_or("麦克风断流线程未运行")?;
+        match arg {
+            "on" | "off" => {
+                if !m.set(arg == "on", Duration::from_secs(16)) {
+                    crate::warn!("mic {arg}: not settled within 16 s");
+                }
+                let s = self.sh.snapshot();
+                if arg == "on" && s.mic.state == "fail" {
+                    return Err(format!("麦克风断流未生效：{}", s.mic.why));
+                }
+                Ok(self.status())
+            }
+            "" | "status" => Ok(self.status()),
+            "sync" => {
+                m.sync();
+                Ok(self.status())
+            }
+            other => Err(format!("用法：mic on|off|status（不认识 {other}）")),
+        }
     }
 
     fn handle(&mut self, line: &str) -> Result<String, String> {
@@ -282,10 +336,28 @@ impl Daemon {
             }
             "config" => Ok(self.sh.config().dump()),
             "reload" => Ok(self.reload()),
+            "mic" => self.mic(arg),
             "quit" => {
                 let r = self.stop();
                 self.quit = true;
                 r.map(|_| "守护进程退出\n".to_string())
+            }
+            "restart" => {
+                let r = self.stop();
+                self.quit = true;
+                // under service.sh exit 75 = start me again; a daemon started by hand just quits
+                // and the CLI starts the new one
+                let supervised = std::env::var_os("RECCTL_SUPERVISED").is_some();
+                if supervised {
+                    self.exit_code = 75;
+                }
+                r.map(|_| {
+                    if supervised {
+                        "守护进程重启（service.sh 负责拉起）\n".to_string()
+                    } else {
+                        "守护进程退出\n".to_string()
+                    }
+                })
             }
             "" => Err("空命令".into()),
             other => Err(format!("未知命令：{other}")),
@@ -421,10 +493,19 @@ pub fn run(foreground: bool) -> i32 {
     let autostart = cfg.flag("AUTOSTART");
     let sh = Arc::new(Shared::new(cfg, Notifier::spawn(paths::moddir())));
     sh.publish();
+    let gate = match mic::Gate::spawn(sh.clone()) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            crate::error!("mic thread: {e}");
+            None
+        }
+    };
     let mut d = Daemon {
         sh: sh.clone(),
         rec: None,
+        mic: gate,
         quit: false,
+        exit_code: 0,
         autostart: autostart.then(Instant::now),
         autostart_logged: false,
     };
@@ -488,6 +569,9 @@ pub fn run(foreground: bool) -> i32 {
     if let Err(e) = d.stop() {
         crate::error!("{e}");
     }
+    if let Some(m) = d.mic.take() {
+        m.quit(Duration::from_secs(8));
+    }
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(paths::pid_file());
     let cfg = sh.config();
@@ -500,7 +584,7 @@ pub fn run(foreground: bool) -> i32 {
         broadcast: cfg.flag("NOTIFY"),
     });
     crate::info!("daemon exit");
-    0
+    d.exit_code
 }
 
 /// Human-readable form of a status block (CLI).
@@ -562,8 +646,34 @@ pub fn describe_kv(kvs: &str) -> String {
         ));
     }
     o.push_str(&format!("目录：{}\n", get("out_dir")));
-    if get("mic_blocked") == "1" {
-        o.push_str("麦克风断流：开启\n");
+    if get("mic_blocked") == "1" || get("mic_shield") == "1" {
+        let why = get("mic_why");
+        let line = match get("mic").as_str() {
+            "closed" => "已断开".to_string(),
+            "open" => format!("放行中（{}）", crate::notify::mic_why_text(&why)),
+            "starting" => "启动中".to_string(),
+            "fail" => format!("⚠ 未生效：{why}"),
+            _ => "开启".to_string(),
+        };
+        o.push_str(&format!(
+            "麦克风断流：{line} · 已拦截 {} 次录音{}\n",
+            n("mic_blocked_n"),
+            if get("mic_tripwire") == "1" {
+                " · codec 绊线开启"
+            } else {
+                ""
+            }
+        ));
+        if n("mic_hidden_n") > 0 {
+            o.push_str(&format!(
+                "⚠ codec 采集通路打开但系统里没有录音：{} 次（详见 recctl log）\n",
+                n("mic_hidden_n")
+            ));
+        }
+        let w = get("mic_warn");
+        if !w.is_empty() {
+            o.push_str(&format!("麦克风断流提示：{w}\n"));
+        }
     }
     let w = get("warn");
     if !w.is_empty() {
