@@ -2,13 +2,14 @@
 //! started with app_process as a child of the daemon, only while the cut-off is on.
 //!
 //! It is the only part that talks to system_server. It holds no policy and keeps no state:
-//!   stdout (events)  ready sdk=N mode_cb=0|1
-//!                    st <mode> <muted 0|1> [uid,source,silenced,device,session,pkg]…
+//!   stdout (events)  ready sdk=N mode_cb=0|1 fgs_cb=0|1
+//!                    st <mode> <muted 0|1> [uid,source,silenced,device,session,pkg]… [m:<uid>]…
 //!                    locked 0|1 | locked err <msg>
 //!                    log <text> | err <text>
 //!   stdin (actions)  mute 0|1   lock 0|1   sync   quit
-//! `st` is a full snapshot (audio mode, the HAL's real mute state, active recordings), sent on
-//! every recording / mode callback and after each action. The mute "lock" is an AppOps user
+//! `st` is a full snapshot (audio mode, the HAL's real mute state, active recordings, and as
+//! `m:<uid>` the uids holding a microphone-type foreground service), sent on every recording /
+//! mode / foreground-service callback and after each action. The mute "lock" is an AppOps user
 //! restriction on MUTE_MICROPHONE held by a binder token of the bridge: nobody else can unmute
 //! while it is held, and it goes away by itself when the bridge process dies. When its stdin
 //! closes (daemon gone) the bridge lifts the lock, unmutes and exits: every failure ends with the
@@ -30,6 +31,8 @@ pub enum Event {
         mode: i32,
         muted: bool,
         recs: Vec<Rec>,
+        /// uids with a microphone-type foreground service
+        mic_fgs: Vec<u32>,
     },
     Locked(Result<bool, String>),
     /// ack of "mute N": what the HAL reports right after it (`muted N H`, or `muted N err …`)
@@ -50,7 +53,14 @@ pub fn parse_line(line: &str) -> Option<Event> {
             let mode = it.next()?.parse().ok()?;
             let muted = it.next()? == "1";
             let mut recs = Vec::new();
+            let mut mic_fgs = Vec::new();
             for e in it {
+                if let Some(u) = e.strip_prefix("m:") {
+                    if let Ok(u) = u.parse::<u32>() {
+                        mic_fgs.push(u);
+                    }
+                    continue;
+                }
                 let f: Vec<&str> = e.splitn(6, ',').collect();
                 if f.len() < 5 {
                     continue;
@@ -70,7 +80,12 @@ pub fn parse_line(line: &str) -> Option<Event> {
                     pkg: f.get(5).copied().unwrap_or("").to_string(),
                 });
             }
-            Some(Event::State { mode, muted, recs })
+            Some(Event::State {
+                mode,
+                muted,
+                recs,
+                mic_fgs,
+            })
         }
         "locked" => Some(Event::Locked(match rest {
             "1" => Ok(true),
@@ -327,10 +342,18 @@ mod tests {
             parse_line("ready sdk=36 mode_cb=1"),
             Some(Event::Ready("sdk=36 mode_cb=1".into()))
         );
-        match parse_line("st 3 1 10123,7,0,7,425,com.tencent.mm 0,6,0,15,9,- -1,1,0,0,0,x bad")
-            .unwrap()
+        match parse_line(
+            "st 3 1 10123,7,0,7,425,com.tencent.mm 0,6,0,15,9,- -1,1,0,0,0,x bad m:10123 m:x",
+        )
+        .unwrap()
         {
-            Event::State { mode, muted, recs } => {
+            Event::State {
+                mode,
+                muted,
+                recs,
+                mic_fgs,
+            } => {
+                assert_eq!(mic_fgs, vec![10123]);
                 assert_eq!(mode, 3);
                 assert!(muted);
                 assert_eq!(recs.len(), 2);
@@ -347,7 +370,8 @@ mod tests {
             Some(Event::State {
                 mode: 0,
                 muted: false,
-                recs: vec![]
+                recs: vec![],
+                mic_fgs: vec![]
             })
         );
         assert_eq!(parse_line("locked 1"), Some(Event::Locked(Ok(true))));

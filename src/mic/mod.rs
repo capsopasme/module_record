@@ -170,6 +170,10 @@ struct Worker {
     mode: i32,
     muted: Option<bool>,
     recs: Vec<Rec>,
+    /// uids holding a microphone-type foreground service
+    mic_fgs: Vec<u32>,
+    /// during a communication-mode episode: whether it opened (for a diagnostic when it never did)
+    comm_opened: Option<bool>,
     // policy
     gate: policy::Gate,
     lists: Lists,
@@ -216,6 +220,8 @@ impl Worker {
             mode: -1,
             muted: None,
             recs: Vec::new(),
+            mic_fgs: Vec::new(),
+            comm_opened: None,
             gate: policy::Gate::default(),
             lists: Lists::default(),
             pk: pkgs::Packages::default(),
@@ -491,6 +497,8 @@ impl Worker {
         self.muted = None;
         self.mute_inflight = 0;
         self.recs.clear();
+        self.mic_fgs.clear();
+        self.comm_opened = None;
         self.seen.clear();
         self.wake_at = None;
         self.restart_at = None;
@@ -570,6 +578,7 @@ impl Worker {
         self.muted = None;
         self.mute_inflight = 0;
         self.recs.clear();
+        self.mic_fgs.clear();
         if !self.wanted {
             return;
         }
@@ -618,7 +627,12 @@ impl Worker {
                 }
                 self.applied = None;
             }
-            Event::State { mode, muted, recs } => self.on_state(mode, muted, recs),
+            Event::State {
+                mode,
+                muted,
+                recs,
+                mic_fgs,
+            } => self.on_state(mode, muted, recs, mic_fgs),
             Event::Muted { on, hal } => {
                 self.mute_inflight = self.mute_inflight.saturating_sub(1);
                 match hal {
@@ -649,11 +663,25 @@ impl Worker {
         }
     }
 
-    fn on_state(&mut self, mode: i32, muted: bool, recs: Vec<Rec>) {
+    fn on_state(&mut self, mode: i32, muted: bool, recs: Vec<Rec>, mic_fgs: Vec<u32>) {
         if mode != self.mode && self.mode != -1 {
             crate::info!("mic: audio mode {}", policy::mode_name(mode));
         }
+        let comm =
+            mode == policy::MODE_IN_COMMUNICATION || mode == policy::MODE_COMMUNICATION_REDIRECT;
+        match (comm, self.comm_opened) {
+            (true, None) => self.comm_opened = Some(false),
+            (false, Some(false)) => {
+                // a VoIP call by an app that is not in MIC_CALL_APPS, or one that neither recorded
+                // nor held a microphone service: worth one line when a call "does not work"
+                crate::info!("mic: communication mode ended, no allowed call app was seen in it");
+                self.comm_opened = None;
+            }
+            (false, Some(true)) => self.comm_opened = None,
+            _ => {}
+        }
         self.mode = mode;
+        self.mic_fgs = mic_fgs;
         // a state line read before the ack of a mute command may have been taken before it
         let current = self.mute_inflight == 0;
         if current {
@@ -761,11 +789,15 @@ impl Worker {
                 true,
                 self.mode,
                 &self.recs,
+                &self.mic_fgs,
                 &self.lists,
                 self.ime_max,
                 Instant::now(),
             );
             self.wake_at = d.wake;
+            if matches!(d.why, Why::Voip(_)) && self.comm_opened.is_some() {
+                self.comm_opened = Some(true);
+            }
             if d.why != self.why {
                 match &d.why {
                     Why::Closed => crate::info!("mic: closed"),

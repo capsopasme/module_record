@@ -183,21 +183,24 @@ Assistant 原来用 `cmd sensor_privacy` 打开 AOSP 的麦克风隐私开关。
 **放行策略：**
 
 - 电话：`MODE_IN_CALL` / `MODE_CALL_REDIRECT` 放行；`MODE_RINGTONE`、`MODE_CALL_SCREENING` 保持断开。挂断（模式回到 NORMAL）立即断开。
-- 网络通话：`MODE_IN_COMMUNICATION` / `MODE_COMMUNICATION_REDIRECT`，并且白名单应用正在录音（没被系统 silenced）才放行。录音停止后保持 1.5 s（通话中切换路由会短暂停掉再开），模式回到 NORMAL 立即断开。
+- 网络通话：`MODE_IN_COMMUNICATION` / `MODE_COMMUNICATION_REDIRECT`，并且白名单应用满足下面任一条件才放行：正在录音（没被系统 silenced），或者持有麦克风类型的前台服务。录音和前台服务都停了以后保持 1.5 s（通话中切换路由会短暂停掉再开）；模式回到 NORMAL 立即断开。
+  - 为什么要看前台服务：实机日志（v1.1.1）显示，微信一拨号就设置通信模式、启动麦克风前台服务（`FOREGROUND_SERVICE_TYPE_MICROPHONE`），但要等对方接听才打开录音。在这之前它会先查系统静音，并在界面上提示“麦克风处于静音状态”。只看录音的话，拨号和响铃阶段麦克风一直是静音的。Android 14 起应用在后台用麦克风必须声明这种前台服务，所以它就是“这个应用正在打电话”的信号。播放语音消息不会启动麦克风前台服务，因此听筒播放语音时不会放行。
+  - 前台服务从 `IProcessObserver.onForegroundServicesChanged(pid, uid, types)` 得到。辅助进程只读参数里开头的三个 int，交易码取自框架自己的 `IProcessObserver$Stub`。读不到时（接口变了）退回只看录音，并在启动日志里写 `fgs_cb=0`。辅助进程启动前就已经存在的前台服务看不到：开启断流时已经在通话中，要等对方的录音开始才放行。
+  - 诊断：如果一次通信模式期间始终没有放行，日志会留一行 `mic: communication mode ended, no allowed call app was seen in it`。
 - 语音输入法：白名单输入法录音时放行，停止后保持 1 s；一次连续听写最多 `MIC_IME_MAX_S` 秒，超过后保持断开，直到它停止录音。输入法在 `onWindowHidden` 时就停录，收起键盘麦克风就断开。audio_input 不需要改代码：放行在几十毫秒内完成，开头最多丢掉一两帧。
 - 本模块的录音：不放行。断流的意思就是“现在谁都别听”。
 - 应用匹配用 appId（`uid % 100000`），分身（user 999）和其他用户里的同一个应用都能匹配。
 
 **为什么守护进程写进 recctl。** recctl 本来就是常驻 root 进程，有 socket、状态推送和日志，只是在主线程之外多一个 `mic` 线程：阻塞在 `poll()` 里，等辅助进程的输出、ALSA 控件事件和控制命令，没有周期定时器。只有放行保持期、重启退避这类一次性计时。
 
-**为什么还要一个 Java 辅助进程。** 录音配置回调（`IRecordingConfigDispatcher`）、音频模式回调（`IAudioModeDispatcher`）和 AppOps 用户限制都只在 Java 框架里。辅助进程用 `app_process` 运行 `lib/micbridge.dex`，**只在断流开启时存在**（一个最小的 Java 进程，平时阻塞在 binder 驱动里；内存占用请实机用 `dumpsys meminfo recctl_mic` 确认）。它不做决策，只做三件事：上报状态（模式、HAL 静音状态、当前录音列表）、执行 `mute` / `lock` 命令、在退出时善后。回调用原始 `Binder` 对象接收（`attachInterface(null, descriptor)` 再经 `Stub.asInterface` 包装），任何一次回调都只触发一次完整的状态重读，不依赖回调参数的格式，所以框架小版本变动不影响它。
+**为什么还要一个 Java 辅助进程。** 录音配置回调（`IRecordingConfigDispatcher`）、音频模式回调（`IAudioModeDispatcher`）和 AppOps 用户限制都只在 Java 框架里。辅助进程用 `app_process` 运行 `lib/micbridge.dex`，**只在断流开启时存在**（一个最小的 Java 进程，平时阻塞在 binder 驱动里；内存占用请实机用 `dumpsys meminfo recctl_mic` 确认）。它不做决策，只做三件事：上报状态（模式、HAL 静音状态、当前录音列表、持有麦克风前台服务的 uid）、执行 `mute` / `lock` 命令、在退出时善后。回调用原始 `Binder` 对象接收（`attachInterface(null, descriptor)` 再经 `Stub.asInterface` 包装），任何一次回调都只触发一次完整的状态重读，不依赖回调参数的格式，所以框架小版本变动不影响它。
 
 协议是按行的文本：
 
 ```
 → mute 0|1   lock 0|1   sync   quit
-← ready sdk=… mode_cb=… op=…
-← st <mode> <hal_muted> <uid,source,silenced,device,session,pkg>…
+← ready sdk=… mode_cb=… fgs_cb=… op=…
+← st <mode> <hal_muted> <uid,source,silenced,device,session,pkg>… m:<uid>…
 ← muted <请求值> <HAL 结果>   （mute 命令的回执；状态行和回执由同一把锁串行化）
 ← locked 0|1  /  locked err …
 ← log …  /  err …

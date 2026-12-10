@@ -16,15 +16,20 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeSet;
 
 /**
  * recctl's framework bridge for the microphone cut-off. Started by the recctl daemon with
  * app_process (as root) while the cut-off is on; see src/mic/bridge.rs for the line protocol.
  *
- * <p>Stateless and policy-free: it reports the audio mode, the HAL's real microphone mute state and
- * the active recordings ({@code st ...}) whenever the framework says something changed, and
- * executes {@code mute}/{@code lock}. Every framework call goes through reflection on the
+ * <p>Policy-free: it reports the audio mode, the HAL's real microphone mute state, the active
+ * recordings and the uids holding a microphone-type foreground service ({@code st ...}) whenever
+ * the framework says something changed, and executes {@code mute}/{@code lock}. The only state
+ * it keeps is that foreground-service set, built from IProcessObserver callbacks (the framework
+ * has no call to read it back). Every framework call goes through reflection on the
  * framework's own AIDL proxies (IAudioService, IAppOpsService), so nothing depends on transaction
  * codes. Callbacks are plain Binder objects handed to the framework through the interface's own
  * Stub.asInterface(): any call on them only means "state changed", the state is then read back
@@ -45,17 +50,23 @@ public final class MicBridge {
      *  state line printed after "muted …" was then taken after the mute. */
     private static final Object STATE_LOCK = new Object();
     private static final Object DIRTY_LOCK = new Object();
+    /** Guards {@link #micFgs}. */
+    private static final Object FGS_LOCK = new Object();
+    /** pid → uid of the processes holding a microphone-type foreground service. */
+    private static final Map<Integer, Integer> micFgs = new HashMap<>();
 
     private static PrintStream out;
     private static Object audio;
     private static Object appOps;
     private static int opMuteMicrophone = 44;
+    private static int fgsTypeMicrophone = 128;
     private static volatile boolean locked;
     private static boolean dirty;
     private static boolean released;
     // the framework holds these through binder references; kept here so nothing depends on that
     private static Ping recordingsCb;
     private static Ping modeCb;
+    private static ProcessWatch processCb;
     private static IBinder.DeathRecipient deathCb;
 
     private MicBridge() {}
@@ -111,6 +122,21 @@ public final class MicBridge {
         } catch (Throwable t) {
             emit("log no mode callback, recordings only: " + describe(t));
         }
+        // VoIP apps start a microphone foreground service for a call (WeChat: when it dials, long
+        // before it opens its recorder); seen through the process observer
+        int haveFgsCb = 0;
+        try {
+            IBinder am = waitService("activity", 10_000);
+            if (am == null) throw new IllegalStateException("no activity service");
+            fgsTypeMicrophone = staticInt("android.content.pm.ServiceInfo",
+                    "FOREGROUND_SERVICE_TYPE_MICROPHONE", 128);
+            processCb = new ProcessWatch();
+            call(asInterface("android.app.IActivityManager", am), "registerProcessObserver",
+                    new Args().obj(asInterface(ProcessWatch.DESC, processCb)));
+            haveFgsCb = 1;
+        } catch (Throwable t) {
+            emit("log no process observer, VoIP calls are seen by their recording only: " + describe(t));
+        }
         // system_server restarted: every registration is gone, let the daemon start a new bridge
         deathCb = new IBinder.DeathRecipient() {
             @Override
@@ -121,7 +147,8 @@ public final class MicBridge {
         };
         a.linkToDeath(deathCb, 0);
 
-        emit("ready sdk=" + Build.VERSION.SDK_INT + " mode_cb=" + haveModeCb + " op=" + opMuteMicrophone);
+        emit("ready sdk=" + Build.VERSION.SDK_INT + " mode_cb=" + haveModeCb + " fgs_cb=" + haveFgsCb
+                + " op=" + opMuteMicrophone);
         markDirty();
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -278,6 +305,9 @@ public final class MicBridge {
                         .append(',').append(num(get(c, "getClientAudioSessionId"), 0))
                         .append(',').append(token(get(c, "getClientPackageName")));
             }
+        }
+        synchronized (FGS_LOCK) {
+            for (int uid : new TreeSet<>(micFgs.values())) sb.append(" m:").append(uid);
         }
         return sb.toString();
     }
@@ -443,6 +473,58 @@ public final class MicBridge {
         Args obj(Object v) {
             objs.add(v);
             return this;
+        }
+    }
+
+    /**
+     * IProcessObserver: keeps {@link #micFgs} from onForegroundServicesChanged(pid, uid, types) and
+     * onProcessDied(pid, uid); every other method is ignored. Only the leading int arguments are
+     * read, after the interface token; the transaction codes come from the framework's own Stub,
+     * so a reordered interface is still read right (and an unknown one is not read at all).
+     */
+    private static final class ProcessWatch extends Binder {
+        static final String DESC = "android.app.IProcessObserver";
+        private final int codeFgs = txCode("onForegroundServicesChanged");
+        private final int codeDied = txCode("onProcessDied");
+
+        ProcessWatch() {
+            if (codeFgs < FIRST_CALL_TRANSACTION) {
+                throw new IllegalStateException("IProcessObserver.onForegroundServicesChanged not found");
+            }
+            attachInterface(null, DESC);
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code < FIRST_CALL_TRANSACTION || code > LAST_CALL_TRANSACTION) {
+                return super.onTransact(code, data, reply, flags);
+            }
+            if (code != codeFgs && code != codeDied) return true;
+            try {
+                data.enforceInterface(DESC);
+                int pid = data.readInt();
+                int uid = data.readInt();
+                boolean mic = code == codeFgs && (data.readInt() & fgsTypeMicrophone) != 0;
+                boolean changed;
+                synchronized (FGS_LOCK) {
+                    Integer old = mic ? micFgs.put(pid, uid) : micFgs.remove(pid);
+                    changed = mic ? !Integer.valueOf(uid).equals(old) : old != null;
+                }
+                if (changed) markDirty();
+            } catch (RuntimeException e) {
+                // a parcel this build cannot read: the recording rule still covers the call
+            }
+            return true;
+        }
+
+        private static int txCode(String method) {
+            try {
+                Field f = Class.forName(DESC + "$Stub").getDeclaredField("TRANSACTION_" + method);
+                f.setAccessible(true);
+                return f.getInt(null);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                return -1;
+            }
         }
     }
 
