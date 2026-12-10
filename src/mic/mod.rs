@@ -170,10 +170,18 @@ struct Worker {
     mode: i32,
     muted: Option<bool>,
     recs: Vec<Rec>,
+    /// uids holding a microphone-type foreground service
+    mic_fgs: Vec<u32>,
+    /// during a communication-mode episode: whether it opened (for a diagnostic when it never did)
+    comm_opened: Option<bool>,
     // policy
     gate: policy::Gate,
     lists: Lists,
     pk: pkgs::Packages,
+    /// packages.list mtime when `pk` was read
+    pk_stamp: Option<std::time::SystemTime>,
+    /// allow-listed packages last reported as not installed
+    missing_logged: Vec<String>,
     ime_max: Duration,
     why: Why,
     wake_at: Option<Instant>,
@@ -216,9 +224,13 @@ impl Worker {
             mode: -1,
             muted: None,
             recs: Vec::new(),
+            mic_fgs: Vec::new(),
+            comm_opened: None,
             gate: policy::Gate::default(),
             lists: Lists::default(),
             pk: pkgs::Packages::default(),
+            pk_stamp: None,
+            missing_logged: Vec::new(),
             ime_max: Duration::from_secs(180),
             why: Why::Off,
             wake_at: None,
@@ -252,26 +264,35 @@ impl Worker {
 
     fn load_config(&mut self) {
         let (call, ime, _) = self.cfg_lists();
+        self.pk_stamp = pkgs::stamp();
         self.pk = pkgs::load();
         self.lists = Lists {
             call_apps: self.pk.app_ids(&call),
             ime_apps: self.pk.app_ids(&ime),
         };
         self.ime_max = Duration::from_secs(self.sh.config().int("MIC_IME_MAX_S").max(1) as u64);
-        let missing: Vec<&String> = call
+        let missing: Vec<String> = call
             .iter()
             .chain(ime.iter())
             .filter(|n| !self.pk.by_name.contains_key(*n))
+            .cloned()
             .collect();
-        if !missing.is_empty() && !self.pk.by_name.is_empty() {
-            crate::info!(
-                "mic: not installed (ignored): {}",
-                missing
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        // once per change, not on every re-read after an app update
+        if !self.pk.by_name.is_empty() && missing != self.missing_logged {
+            if !missing.is_empty() {
+                crate::info!("mic: not installed (ignored): {}", missing.join(", "));
+            }
+            self.missing_logged = missing;
+        }
+    }
+
+    /// A reinstalled call app or input method has a new uid: re-read the lists when
+    /// packages.list changed. Called on new recordings, microphone services and mode changes
+    /// only (a stat, no periodic work).
+    fn refresh_packages(&mut self) {
+        let stamp = pkgs::stamp();
+        if stamp.is_some() && stamp != self.pk_stamp {
+            self.load_config();
         }
     }
 
@@ -491,6 +512,8 @@ impl Worker {
         self.muted = None;
         self.mute_inflight = 0;
         self.recs.clear();
+        self.mic_fgs.clear();
+        self.comm_opened = None;
         self.seen.clear();
         self.wake_at = None;
         self.restart_at = None;
@@ -570,6 +593,7 @@ impl Worker {
         self.muted = None;
         self.mute_inflight = 0;
         self.recs.clear();
+        self.mic_fgs.clear();
         if !self.wanted {
             return;
         }
@@ -618,7 +642,12 @@ impl Worker {
                 }
                 self.applied = None;
             }
-            Event::State { mode, muted, recs } => self.on_state(mode, muted, recs),
+            Event::State {
+                mode,
+                muted,
+                recs,
+                mic_fgs,
+            } => self.on_state(mode, muted, recs, mic_fgs),
             Event::Muted { on, hal } => {
                 self.mute_inflight = self.mute_inflight.saturating_sub(1);
                 match hal {
@@ -649,11 +678,27 @@ impl Worker {
         }
     }
 
-    fn on_state(&mut self, mode: i32, muted: bool, recs: Vec<Rec>) {
+    fn on_state(&mut self, mode: i32, muted: bool, recs: Vec<Rec>, mic_fgs: Vec<u32>) {
         if mode != self.mode && self.mode != -1 {
             crate::info!("mic: audio mode {}", policy::mode_name(mode));
         }
+        let comm =
+            mode == policy::MODE_IN_COMMUNICATION || mode == policy::MODE_COMMUNICATION_REDIRECT;
+        match (comm, self.comm_opened) {
+            (true, None) => self.comm_opened = Some(false),
+            (false, Some(false)) => {
+                // a VoIP call by an app that is not in MIC_CALL_APPS, or one that neither recorded
+                // nor held a microphone service: worth one line when a call "does not work"
+                crate::info!("mic: communication mode ended, no allowed call app was seen in it");
+                self.comm_opened = None;
+            }
+            (false, Some(true)) => self.comm_opened = None,
+            _ => {}
+        }
+        let mode_changed = mode != self.mode;
+        let fgs_changed = mic_fgs != self.mic_fgs;
         self.mode = mode;
+        self.mic_fgs = mic_fgs;
         // a state line read before the ack of a mute command may have been taken before it
         let current = self.mute_inflight == 0;
         if current {
@@ -668,6 +713,9 @@ impl Worker {
             .collect();
         self.recs = recs;
         self.seen = keys;
+        if !fresh.is_empty() || mode_changed || fgs_changed {
+            self.refresh_packages();
+        }
         self.evaluate();
 
         if self.applied != Some(false) {
@@ -761,11 +809,15 @@ impl Worker {
                 true,
                 self.mode,
                 &self.recs,
+                &self.mic_fgs,
                 &self.lists,
                 self.ime_max,
                 Instant::now(),
             );
             self.wake_at = d.wake;
+            if matches!(d.why, Why::Voip(_)) && self.comm_opened.is_some() {
+                self.comm_opened = Some(true);
+            }
             if d.why != self.why {
                 match &d.why {
                     Why::Closed => crate::info!("mic: closed"),

@@ -474,6 +474,49 @@ fn mic_gate_follows_calls() {
     e.ctl("recs ");
     e.wait_kv("mic", "closed");
 
+    // WeChat dialing: communication mode + its microphone foreground service, no recorder yet →
+    // open (it checks the mute before the other side answers); another app's service does not
+    // count; hanging up closes
+    e.ctl("recs m:10500");
+    e.ctl("mode 3");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.kv("mic"), "closed");
+    e.ctl("recs m:10500 m:10123");
+    e.wait_kv("mic", "open");
+    assert_eq!(e.kv("mic_why"), "voip:com.tencent.mm");
+    e.ctl("recs ");
+    e.ctl("mode 0");
+    e.wait_kv("mic", "closed");
+    // WeChat reinstalled while the cut-off is on (e.g. the Play build over the domestic one):
+    // new uid, picked up from packages.list without toggling the cut-off
+    std::fs::write(
+        e.root.join("packages.list"),
+        "com.tencent.mm 10777 0 /data/user/0/com.tencent.mm default 3002 0 1\n\
+         io.github.capsopasme.audioinput 10321 0 /data/user/0/x default 3002 0 1\n\
+         com.example.spy 10500 0 /data/user/0/y default 3002 0 1\n",
+    )
+    .unwrap();
+    e.ctl("mode 3");
+    e.ctl("recs m:10777");
+    e.wait_kv("mic", "open");
+    assert_eq!(e.kv("mic_why"), "voip:com.tencent.mm");
+    e.ctl("recs ");
+    e.ctl("mode 0");
+    e.wait_kv("mic", "closed");
+    // a communication-mode episode that never opened leaves one line in the log
+    e.ctl("mode 3");
+    std::thread::sleep(Duration::from_millis(200));
+    e.ctl("mode 0");
+    let t = Instant::now();
+    while !e.ok(&["log", "5"]).contains("no allowed call app") {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "{}",
+            e.ok(&["log", "10"])
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
     // another app recording while closed: re-muted, counted
     let before = e.bridge_log().len();
     e.ctl("recs 10500,1,0,15,9,com.example.spy");

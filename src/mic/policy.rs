@@ -7,9 +7,14 @@
 //! - a phone call: audio mode IN_CALL / CALL_REDIRECT, on any route (earpiece, speaker,
 //!   Bluetooth, USB). RINGTONE and CALL_SCREENING (AI call answering) stay closed.
 //! - a VoIP call: mode IN_COMMUNICATION / COMMUNICATION_REDIRECT *and* an app from MIC_CALL_APPS
-//!   records (not silenced). Voice messages, recorded in NORMAL mode, stay closed. When that
-//!   app's recording stops while the mode is still a call mode (route change, codec restart) the
-//!   window is held for VOIP_HOLD; when the mode drops back to NORMAL it closes at once.
+//!   either records (not silenced) or holds a microphone-type foreground service. The service is
+//!   what an app starts for a call (Android 14+ requires it for background capture): WeChat starts
+//!   it as soon as it dials, but opens its recorder only once the other side answers and checks
+//!   the system mute before that ("麦克风处于静音状态") — so the window opens while it rings.
+//!   Voice messages (recorded in NORMAL mode, played without a microphone service) stay closed.
+//!   When the app's recording and service stop while the mode is still a call mode (route
+//!   change, codec restart) the window is held for VOIP_HOLD; when the mode drops back to NORMAL
+//!   it closes at once.
 //! - a voice input method: an app from MIC_IME_APPS records (not silenced); held IME_HOLD after
 //!   its recording stops (stop/start between sentences), at most MIC_IME_MAX_S per continuous
 //!   dictation, then closed until it stops.
@@ -113,25 +118,30 @@ impl Gate {
         *self = Gate::default();
     }
 
+    /// `mic_fgs`: uids holding a microphone-type foreground service.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &mut self,
         wanted: bool,
         mode: i32,
         recs: &[Rec],
+        mic_fgs: &[u32],
         lists: &Lists,
         ime_max: Duration,
         now: Instant,
     ) -> Decision {
-        let d = self.decide_inner(wanted, mode, recs, lists, ime_max, now);
+        let d = self.decide_inner(wanted, mode, recs, mic_fgs, lists, ime_max, now);
         self.last = Some(d.why.clone());
         d
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide_inner(
         &mut self,
         wanted: bool,
         mode: i32,
         recs: &[Rec],
+        mic_fgs: &[u32],
         lists: &Lists,
         ime_max: Duration,
         now: Instant,
@@ -201,7 +211,13 @@ impl Gate {
             };
         }
         if is_comm_mode(mode) {
-            if let Some(uid) = live(&lists.call_apps) {
+            let in_call = live(&lists.call_apps).or_else(|| {
+                mic_fgs
+                    .iter()
+                    .copied()
+                    .find(|u| lists.call_apps.contains(&app_id(*u)))
+            });
+            if let Some(uid) = in_call {
                 self.voip_until = None;
                 self.voip_uid = uid;
                 return Decision {
@@ -269,11 +285,17 @@ mod tests {
     fn off_and_closed() {
         let mut g = Gate::default();
         let t = Instant::now();
-        assert_eq!(g.decide(false, 2, &[], &lists(), MAX, t).why, Why::Off);
-        assert_eq!(g.decide(true, 0, &[], &lists(), MAX, t).why, Why::Closed);
+        assert_eq!(g.decide(false, 2, &[], &[], &lists(), MAX, t).why, Why::Off);
+        assert_eq!(
+            g.decide(true, 0, &[], &[], &lists(), MAX, t).why,
+            Why::Closed
+        );
         // a random app or a system component recording: closed
         let r = [rec(OTHER, 1), rec(1000, 6), rec(0, 6)];
-        assert_eq!(g.decide(true, 0, &r, &lists(), MAX, t).why, Why::Closed);
+        assert_eq!(
+            g.decide(true, 0, &r, &[], &lists(), MAX, t).why,
+            Why::Closed
+        );
     }
 
     #[test]
@@ -281,25 +303,34 @@ mod tests {
         let mut g = Gate::default();
         let t = Instant::now();
         assert_eq!(
-            g.decide(true, MODE_RINGTONE, &[], &lists(), MAX, t).why,
-            Why::Closed
-        );
-        assert_eq!(
-            g.decide(true, MODE_CALL_SCREENING, &[rec(1000, 7)], &lists(), MAX, t)
+            g.decide(true, MODE_RINGTONE, &[], &[], &lists(), MAX, t)
                 .why,
             Why::Closed
         );
         assert_eq!(
-            g.decide(true, MODE_IN_CALL, &[], &lists(), MAX, t).why,
+            g.decide(
+                true,
+                MODE_CALL_SCREENING,
+                &[rec(1000, 7)],
+                &[],
+                &lists(),
+                MAX,
+                t
+            )
+            .why,
+            Why::Closed
+        );
+        assert_eq!(
+            g.decide(true, MODE_IN_CALL, &[], &[], &lists(), MAX, t).why,
             Why::Call
         );
         assert_eq!(
-            g.decide(true, MODE_CALL_REDIRECT, &[], &lists(), MAX, t)
+            g.decide(true, MODE_CALL_REDIRECT, &[], &[], &lists(), MAX, t)
                 .why,
             Why::Call
         );
         // hang up: closed at once, no hold
-        let d = g.decide(true, 0, &[], &lists(), MAX, t);
+        let d = g.decide(true, 0, &[], &[], &lists(), MAX, t);
         assert_eq!(d.why, Why::Closed);
         assert_eq!(d.wake, None);
     }
@@ -310,51 +341,112 @@ mod tests {
         let t = Instant::now();
         // voice message: NORMAL mode → closed
         assert_eq!(
-            g.decide(true, 0, &[rec(WX, 1)], &lists(), MAX, t).why,
+            g.decide(true, 0, &[rec(WX, 1)], &[], &lists(), MAX, t).why,
             Why::Closed
         );
         // other app in communication mode → closed
         assert_eq!(
-            g.decide(true, 3, &[rec(OTHER, 7)], &lists(), MAX, t).why,
+            g.decide(true, 3, &[rec(OTHER, 7)], &[], &lists(), MAX, t)
+                .why,
             Why::Closed
         );
         // silenced recording does not count
         let mut s = rec(WX, 7);
         s.silenced = true;
-        assert_eq!(g.decide(true, 3, &[s], &lists(), MAX, t).why, Why::Closed);
+        assert_eq!(
+            g.decide(true, 3, &[s], &[], &lists(), MAX, t).why,
+            Why::Closed
+        );
         // WeChat call, also as a clone (user 999)
         assert_eq!(
-            g.decide(true, 3, &[rec(WX, 7)], &lists(), MAX, t).why,
+            g.decide(true, 3, &[rec(WX, 7)], &[], &lists(), MAX, t).why,
             Why::Voip(WX)
         );
         let clone = 99_900_000 + WX;
         assert_eq!(
-            g.decide(true, 3, &[rec(clone, 7)], &lists(), MAX, t).why,
+            g.decide(true, 3, &[rec(clone, 7)], &[], &lists(), MAX, t)
+                .why,
             Why::Voip(clone)
         );
+    }
+
+    #[test]
+    fn voip_microphone_service_opens_before_recording() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        // WeChat dialing: communication mode + its microphone service, no recorder yet
+        assert_eq!(
+            g.decide(true, 3, &[], &[WX], &lists(), MAX, t).why,
+            Why::Voip(WX)
+        );
+        // clone (user 999) too
+        let clone = 99_900_000 + WX;
+        let mut g2 = Gate::default();
+        assert_eq!(
+            g2.decide(true, 3, &[], &[clone], &lists(), MAX, t).why,
+            Why::Voip(clone)
+        );
+        // answered: its recording takes over
+        assert_eq!(
+            g.decide(true, 3, &[rec(WX, 7)], &[WX], &lists(), MAX, t)
+                .why,
+            Why::Voip(WX)
+        );
+        // a microphone service in NORMAL mode (no call): closed
+        let mut g3 = Gate::default();
+        assert_eq!(
+            g3.decide(true, 0, &[], &[WX], &lists(), MAX, t).why,
+            Why::Closed
+        );
+        // another app's microphone service in communication mode: closed
+        assert_eq!(
+            g3.decide(true, 3, &[], &[OTHER], &lists(), MAX, t).why,
+            Why::Closed
+        );
+        // hung up: service gone and mode NORMAL → closed at once
+        let d = g.decide(true, 0, &[], &[], &lists(), MAX, t + Duration::from_secs(5));
+        assert_eq!(d.why, Why::Closed);
+        assert_eq!(d.wake, None);
     }
 
     #[test]
     fn voip_hold_only_while_mode_stays() {
         let mut g = Gate::default();
         let t = Instant::now();
-        g.decide(true, 3, &[rec(WX, 7)], &lists(), MAX, t);
+        g.decide(true, 3, &[rec(WX, 7)], &[], &lists(), MAX, t);
         // recording restarts (route change): held
-        let d = g.decide(true, 3, &[], &lists(), MAX, t + Duration::from_millis(100));
+        let d = g.decide(
+            true,
+            3,
+            &[],
+            &[],
+            &lists(),
+            MAX,
+            t + Duration::from_millis(100),
+        );
         assert_eq!(d.why, Why::Voip(WX));
         assert_eq!(d.wake, Some(t + Duration::from_millis(100) + VOIP_HOLD));
-        let d = g.decide(true, 3, &[], &lists(), MAX, t + Duration::from_millis(1700));
+        let d = g.decide(
+            true,
+            3,
+            &[],
+            &[],
+            &lists(),
+            MAX,
+            t + Duration::from_millis(1700),
+        );
         assert_eq!(d.why, Why::Closed);
         // back, then the call ends (mode NORMAL): closed immediately
         g.decide(
             true,
             3,
             &[rec(WX, 7)],
+            &[],
             &lists(),
             MAX,
             t + Duration::from_secs(2),
         );
-        let d = g.decide(true, 0, &[], &lists(), MAX, t + Duration::from_secs(3));
+        let d = g.decide(true, 0, &[], &[], &lists(), MAX, t + Duration::from_secs(3));
         assert_eq!(d.why, Why::Closed);
         assert_eq!(d.wake, None);
     }
@@ -363,16 +455,17 @@ mod tests {
     fn ime_window_hold_and_cap() {
         let mut g = Gate::default();
         let t = Instant::now();
-        let d = g.decide(true, 0, &[rec(IME, 6)], &lists(), MAX, t);
+        let d = g.decide(true, 0, &[rec(IME, 6)], &[], &lists(), MAX, t);
         assert_eq!(d.why, Why::Ime(IME));
         assert_eq!(d.wake, Some(t + MAX));
         // between sentences
-        let d = g.decide(true, 0, &[], &lists(), MAX, t + Duration::from_secs(5));
+        let d = g.decide(true, 0, &[], &[], &lists(), MAX, t + Duration::from_secs(5));
         assert_eq!(d.why, Why::Ime(IME));
         let d = g.decide(
             true,
             0,
             &[rec(IME, 6)],
+            &[],
             &lists(),
             MAX,
             t + Duration::from_millis(5500),
@@ -383,6 +476,7 @@ mod tests {
             true,
             0,
             &[rec(IME, 6)],
+            &[],
             &lists(),
             MAX,
             t + Duration::from_secs(181),
@@ -392,18 +486,28 @@ mod tests {
             true,
             0,
             &[rec(IME, 6)],
+            &[],
             &lists(),
             MAX,
             t + Duration::from_secs(200),
         );
         assert_eq!(d.why, Why::Closed);
         // stops, then a new dictation gets a fresh window
-        let d = g.decide(true, 0, &[], &lists(), MAX, t + Duration::from_secs(201));
+        let d = g.decide(
+            true,
+            0,
+            &[],
+            &[],
+            &lists(),
+            MAX,
+            t + Duration::from_secs(201),
+        );
         assert_eq!(d.why, Why::Closed);
         let d = g.decide(
             true,
             0,
             &[rec(IME, 6)],
+            &[],
             &lists(),
             MAX,
             t + Duration::from_secs(202),
@@ -415,11 +519,27 @@ mod tests {
     fn ime_hold_expires() {
         let mut g = Gate::default();
         let t = Instant::now();
-        g.decide(true, 0, &[rec(IME, 6)], &lists(), MAX, t);
-        let d = g.decide(true, 0, &[], &lists(), MAX, t + Duration::from_millis(200));
+        g.decide(true, 0, &[rec(IME, 6)], &[], &lists(), MAX, t);
+        let d = g.decide(
+            true,
+            0,
+            &[],
+            &[],
+            &lists(),
+            MAX,
+            t + Duration::from_millis(200),
+        );
         assert_eq!(d.why, Why::Ime(IME));
         assert_eq!(d.wake, Some(t + Duration::from_millis(200) + IME_HOLD));
-        let d = g.decide(true, 0, &[], &lists(), MAX, t + Duration::from_millis(1300));
+        let d = g.decide(
+            true,
+            0,
+            &[],
+            &[],
+            &lists(),
+            MAX,
+            t + Duration::from_millis(1300),
+        );
         assert_eq!(d.why, Why::Closed);
         assert_eq!(d.wake, None);
     }
@@ -428,19 +548,19 @@ mod tests {
     fn call_wins_over_ime() {
         let mut g = Gate::default();
         let t = Instant::now();
-        g.decide(true, 0, &[rec(IME, 6)], &lists(), MAX, t);
+        g.decide(true, 0, &[rec(IME, 6)], &[], &lists(), MAX, t);
         assert_eq!(
-            g.decide(true, 2, &[rec(IME, 6)], &lists(), MAX, t).why,
+            g.decide(true, 2, &[rec(IME, 6)], &[], &lists(), MAX, t).why,
             Why::Call
         );
         // empty lists: nothing but phone calls opens
         let empty = Lists::default();
         let mut g = Gate::default();
         assert_eq!(
-            g.decide(true, 3, &[rec(WX, 7), rec(IME, 6)], &empty, MAX, t)
+            g.decide(true, 3, &[rec(WX, 7), rec(IME, 6)], &[], &empty, MAX, t)
                 .why,
             Why::Closed
         );
-        assert_eq!(g.decide(true, 2, &[], &empty, MAX, t).why, Why::Call);
+        assert_eq!(g.decide(true, 2, &[], &[], &empty, MAX, t).why, Why::Call);
     }
 }

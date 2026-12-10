@@ -48,6 +48,12 @@ pub fn load() -> Packages {
     parse(&std::fs::read_to_string(packages_list()).unwrap_or_default())
 }
 
+/// When packages.list last changed (the system rewrites it on every install, update and
+/// uninstall): a reinstalled app gets a new uid.
+pub fn stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(packages_list()).ok()?.modified().ok()
+}
+
 impl Packages {
     pub fn app_ids(&self, names: &[String]) -> HashSet<u32> {
         names
