@@ -96,8 +96,8 @@ const KEYS: &[KeyDef] = &[
     // ---- microphone cut-off (recctl mic on|off)
     KeyDef { key: "MIC_CALL_APPS", kind: Kind::PkgList, default: "com.tencent.mm,com.tencent.mobileqq,com.tencent.tim", live: true,
         help: "麦克风断流时，这些应用的网络通话自动放行（通话模式下录音才算；语音消息不放行）。逗号分隔，留空=只放行电话" },
-    KeyDef { key: "MIC_IME_APPS", kind: Kind::PkgList, default: "io.github.capsopasme.audioinput,org.fcitx.fcitx5.android", live: true,
-        help: "麦克风断流时，这些语音输入法开始录音即放行，停止 1 秒后恢复断流。逗号分隔，留空=不放行输入法" },
+    KeyDef { key: "MIC_IME_APPS", kind: Kind::PkgList, default: "io.github.capsopasme.audioinput,org.fcitx.fcitx5.android,io.github.capsopasme.assistant", live: true,
+        help: "麦克风断流时，这些语音输入法和助手开始录音即放行，停止 1 秒后恢复断流。逗号分隔，留空=都不放行" },
     KeyDef { key: "MIC_IME_MAX_S", kind: Kind::Int(10, 1800), default: "180", live: true,
         help: "语音输入单次连续放行最长秒数，超时后断开直到它停止录音" },
     KeyDef { key: "MIC_DENY_APPS", kind: Kind::PkgList, default: "com.miui.voicetrigger,com.miui.voiceassist", live: true,
@@ -114,6 +114,16 @@ const KEYS: &[KeyDef] = &[
     KeyDef { key: "NICE", kind: Kind::Int(0, 19), default: "10", live: false,
         help: "守护进程 nice 值（重启守护进程生效）" },
 ];
+
+/// Revision of the settings file. The file is written out in full on first start and kept across
+/// module updates, so a changed default never reaches an existing installation by itself: every
+/// such change is one step in [`Config::migrate`], applied once (the revision reached is kept in
+/// paths::config_rev). Once, so that a user who undoes it afterwards is not overruled.
+pub const REVISION: u32 = 2;
+
+/// MIC_IME_APPS as shipped before revision 2
+const IME_APPS_REV1: &str = "io.github.capsopasme.audioinput,org.fcitx.fcitx5.android";
+const ASSISTANT: &str = "io.github.capsopasme.assistant";
 
 fn def(key: &str) -> Option<&'static KeyDef> {
     KEYS.iter().find(|d| d.key == key)
@@ -294,6 +304,26 @@ impl Config {
         Ok(v)
     }
 
+    /// Brings settings from an older revision up to date; returns what was done, for the log.
+    /// Only values still at their old default are touched: an edited list is the user's decision.
+    pub fn migrate(&mut self, from: u32) -> Vec<String> {
+        let mut notes = Vec::new();
+        if from < 2 {
+            // Assistant's dictation gets a window like a voice input method
+            let new = def("MIC_IME_APPS").map_or("", |d| d.default);
+            let cur = self.text("MIC_IME_APPS");
+            if cur == IME_APPS_REV1 {
+                self.values.insert("MIC_IME_APPS", new.to_string());
+                notes.push(format!("MIC_IME_APPS={new} (was the old default)"));
+            } else if !cur.split(',').any(|p| p == ASSISTANT) {
+                notes.push(format!(
+                    "MIC_IME_APPS={cur} was edited, left as it is: {ASSISTANT} stays cut off"
+                ));
+            }
+        }
+        notes
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values
             .get(key.to_ascii_uppercase().as_str())
@@ -416,6 +446,37 @@ mod tests {
         assert!(c.set("MIC_DENY_APPS", "com.x;rm -rf").is_err());
         assert!(c.set("MIC_DENY_APPS", "nodot").is_err());
         assert!(c.set("NOPE", "1").is_err());
+    }
+
+    #[test]
+    fn migrates_only_untouched_values() {
+        let list = |c: &Config| c.text("MIC_IME_APPS").to_string();
+        let new = list(&Config::default());
+        assert!(new.ends_with(",io.github.capsopasme.assistant"));
+
+        // written out by 1.1.x
+        let (mut c, _) = Config::parse(&format!("MIC_IME_APPS={IME_APPS_REV1}\nBITRATE_KBPS=32\n"));
+        assert_eq!(c.migrate(1).len(), 1);
+        assert_eq!(list(&c), new);
+        assert_eq!(c.int("BITRATE_KBPS"), 32);
+        // a file from before the cut-off has no such line: the default applies, nothing to do
+        let (mut c, _) = Config::parse("BITRATE_KBPS=32\n");
+        assert!(c.migrate(1).is_empty());
+        assert_eq!(list(&c), new);
+        // edited or emptied: left alone, with a note
+        for v in ["", "com.example.ime"] {
+            let (mut c, _) = Config::parse(&format!("MIC_IME_APPS={v}\n"));
+            assert_eq!(c.migrate(1).len(), 1);
+            assert_eq!(list(&c), v);
+        }
+        // added by hand before the update
+        let (mut c, _) =
+            Config::parse("MIC_IME_APPS=com.example.ime,io.github.capsopasme.assistant\n");
+        assert!(c.migrate(1).is_empty());
+        // taken out again after the update: stays out
+        let (mut c, _) = Config::parse(&format!("MIC_IME_APPS={IME_APPS_REV1}\n"));
+        assert!(c.migrate(REVISION).is_empty());
+        assert_eq!(list(&c), IME_APPS_REV1);
     }
 
     #[test]

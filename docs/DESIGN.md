@@ -188,6 +188,8 @@ Assistant 原来用 `cmd sensor_privacy` 打开 AOSP 的麦克风隐私开关。
   - 前台服务从 `IProcessObserver.onForegroundServicesChanged(pid, uid, types)` 得到。辅助进程只读参数里开头的三个 int，交易码取自框架自己的 `IProcessObserver$Stub`。读不到时（接口变了）退回只看录音，并在启动日志里写 `fgs_cb=0`。辅助进程启动前就已经存在的前台服务看不到：开启断流时已经在通话中，要等对方的录音开始才放行。
   - 诊断：如果一次通信模式期间始终没有放行，日志会留一行 `mic: communication mode ended, no allowed call app was seen in it`。
 - 语音输入法：白名单输入法录音时放行，停止后保持 1 s；一次连续听写最多 `MIC_IME_MAX_S` 秒，超过后保持断开，直到它停止录音。输入法在 `onWindowHidden` 时就停录，收起键盘麦克风就断开。audio_input 不需要改代码：放行在几十毫秒内完成，开头最多丢掉一两帧。
+- 助手听写：Assistant 和语音输入法走同一条规则（同在 `MIC_IME_APPS`），不另设“面板可见即放行”。判断依据是它的录音流，面板开着但没在听、误触后已经停录，都不会开着麦克风；也不需要应用来通知模块，应用崩溃时录音流消失，窗口照样关上。锁屏时不录音由 Assistant 自己保证。
+- 配置迁移：`config.conf` 首次启动时写出全部键，升级时保留，所以改默认值到不了已有的安装。`config::REVISION` 每加一，`Config::migrate` 就补一步，守护进程启动时执行一次，已执行到的版本记在 `config.rev`。只改仍等于旧默认值的项；用户升级后再改回去，不会被重新覆盖。
 - 本模块的录音：不放行。断流的意思就是“现在谁都别听”。
 - 应用匹配用 appId（`uid % 100000`），分身（user 999）和其他用户里的同一个应用都能匹配。包名从 `/data/system/packages.list` 解析成 appId。按包名匹配，所以国内版和 Google Play 版微信（都是 `com.tencent.mm`）一样处理。应用重装后 uid 会变：packages.list 一有变化，下一次出现新录音、麦克风前台服务或模式切换时就重新解析，不需要重开断流。
 

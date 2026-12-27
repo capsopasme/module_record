@@ -41,6 +41,10 @@ pub fn pid_file() -> PathBuf {
 pub fn config_file() -> PathBuf {
     data_dir().join("config.conf")
 }
+/// Settings revision reached (see config::REVISION); absent before 1.1.3
+pub fn config_rev() -> PathBuf {
+    data_dir().join("config.rev")
+}
 pub fn log_file() -> PathBuf {
     data_dir().join("recctl.log")
 }

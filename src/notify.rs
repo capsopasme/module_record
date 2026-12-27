@@ -66,6 +66,7 @@ pub fn mic_why_text(why: &str) -> String {
     match why.split_once(':') {
         _ if why == "call" => "通话".into(),
         Some(("voip", p)) => format!("网络通话 {p}"),
+        Some(("ime", p)) if p.starts_with("io.github.capsopasme.assistant") => "助手听写".into(),
         Some(("ime", p)) => format!("语音输入 {p}"),
         _ => why.to_string(),
     }

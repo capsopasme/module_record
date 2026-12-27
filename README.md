@@ -6,7 +6,7 @@
 - **TEN VAD 检测人声**：先用能量门控，再用迟滞双阈值，前后各留缓冲，保证句首、句尾和说话中间的停顿不被切掉。
 - **Opus 编码**：16 kHz 单声道 SILK，20 kbps，大约每小时人声 9 MB。
 - **时间戳索引**：每个 `.opus` 都有一个同名 `.jsonl`，记录每一段话的真实时间，方便交给 AI 转写和总结时引用“14:23 说了什么”。
-- **麦克风断流**：在 Audio HAL 层把麦克风采集清零，系统自带组件也听不到；外放不受影响。电话、微信/QQ 通话、语音输入法自动放行，结束后立即断开。
+- **麦克风断流**：在 Audio HAL 层把麦克风采集清零，系统自带组件也听不到；外放不受影响。电话、微信/QQ 通话、语音输入法和 Assistant 听写自动放行，结束后立即断开。
 
 目标机型是小米 13（fuxi / SM8550）· HyperOS 3（Android 16）· KernelSU Next，Android 12+ 的 arm64 设备理论上都能用。逐条设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -83,6 +83,7 @@ HyperOS 关掉了 AOSP 的麦克风隐私开关（`config_supportsMicToggle=fals
   - 电话接通（`MODE_IN_CALL`）时放行，挂断立即断开；响铃期间保持断开。
   - 微信 / QQ / TIM 通话：在通信模式下，只要这些应用在录音或持有麦克风前台服务就放行。微信一拨号就会启动这个服务，所以拨号、响铃阶段就已经放行，不会提示“麦克风处于静音状态”。挂断后 1.5 秒内断开。发语音消息、用听筒听语音消息都不放行。
   - 语音输入法（audio_input、fcitx5）录音时放行，停止后 1 秒断开；连续听写最长 3 分钟（`MIC_IME_MAX_S`），之后保持断开，直到输入法停止录音再重新计时。
+  - Assistant 听你说话时按同一规则放行（1.1.3 起）：只在它真正录音的那几秒放行，面板开着不录音不算；锁屏时它自己不会录音。放行是整机的取消静音，这几秒里其他正在录音的应用能不能录到，由系统的并发录音规则决定。
   - 本模块自己的录音不放行，断流期间保持暂停。
 - **补漏**：
   - MMAP（低延迟）录音流在静音之后才打开时，HAL 不会自动静音它。所以每出现一条新录音都会重新下发一次静音。
@@ -145,7 +146,7 @@ HyperOS 关掉了 AOSP 的麦克风隐私开关（`config_supportsMicToggle=fals
 | `MAX_HOURS` | 12 | 单次录音最长小时数，0 = 不限（即时） |
 | `PAUSE_ON_MIC_BLOCK` | 1 | 麦克风断流期间暂停录音（即时） |
 | `MIC_CALL_APPS` | `com.tencent.mm,com.tencent.mobileqq,com.tencent.tim` | 通信模式下录音时放行的应用（即时） |
-| `MIC_IME_APPS` | `io.github.capsopasme.audioinput,org.fcitx.fcitx5.android` | 录音时放行的语音输入法（即时） |
+| `MIC_IME_APPS` | `io.github.capsopasme.audioinput,org.fcitx.fcitx5.android,io.github.capsopasme.assistant` | 录音时放行的语音输入法和助手（即时）。从旧版升级时，没改过的旧默认值会自动补上助手，改过的列表保持不动 |
 | `MIC_IME_MAX_S` | 180 | 输入法连续放行的最长秒数（即时） |
 | `MIC_DENY_APPS` | `com.miui.voicetrigger,com.miui.voiceassist` | 断流期间禁止录音的语音唤醒应用（即时） |
 | `MIC_TRIPWIRE` | 1 | codec 绊线（只读 ALSA 控件事件）（即时） |
