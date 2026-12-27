@@ -415,6 +415,36 @@ fn make_private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Writes the default config on first start, and applies the changes of newer settings revisions
+/// to an existing one, once.
+fn bring_up_to_date(cfg: &mut Config, path: &Path) {
+    let rev_file = paths::config_rev();
+    let rev = std::fs::read_to_string(&rev_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    let fresh = !path.exists();
+    if !fresh && rev >= config::REVISION {
+        return;
+    }
+    let before = cfg.clone();
+    if !fresh {
+        for n in cfg.migrate(rev) {
+            crate::info!("config: {n}");
+        }
+    }
+    if fresh || *cfg != before {
+        if let Err(e) = cfg.save(path) {
+            // in effect for this run; tried again at the next start (no revision written)
+            crate::warn!("cannot write config: {e}");
+            return;
+        }
+    }
+    if let Err(e) = std::fs::write(&rev_file, format!("{}\n", config::REVISION)) {
+        crate::warn!("cannot write {}: {e}", rev_file.display());
+    }
+}
+
 pub fn run(foreground: bool) -> i32 {
     if !foreground {
         let _ = sys::new_session();
@@ -459,15 +489,11 @@ pub fn run(foreground: bool) -> i32 {
     let _ = std::fs::write(paths::pid_file(), format!("{}\n", std::process::id()));
 
     let cfg_path = paths::config_file();
-    let (cfg, warns) = Config::load(&cfg_path);
+    let (mut cfg, warns) = Config::load(&cfg_path);
     for w in &warns {
         crate::warn!("config: {w}");
     }
-    if !cfg_path.exists() {
-        if let Err(e) = cfg.save(&cfg_path) {
-            crate::warn!("cannot write default config: {e}");
-        }
-    }
+    bring_up_to_date(&mut cfg, &cfg_path);
     crate::info!("{}", power::apply(&cfg));
 
     // block the signals before any thread exists, so all threads inherit the mask

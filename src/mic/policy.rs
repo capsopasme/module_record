@@ -17,7 +17,8 @@
 //!   it closes at once.
 //! - a voice input method: an app from MIC_IME_APPS records (not silenced); held IME_HOLD after
 //!   its recording stops (stop/start between sentences), at most MIC_IME_MAX_S per continuous
-//!   dictation, then closed until it stops.
+//!   dictation, then closed until it stops. Assistant's dictation is in that list too: it only
+//!   records while it listens, and by itself refuses to on the lock screen.
 //!
 //! Everything else stays closed: other apps, system components, recctl's own recorder.
 

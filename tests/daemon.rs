@@ -379,6 +379,7 @@ while True:
         root.join("packages.list"),
         "com.tencent.mm 10123 0 /data/user/0/com.tencent.mm default 3002 0 1\n\
          io.github.capsopasme.audioinput 10321 0 /data/user/0/x default 3002 0 1\n\
+         io.github.capsopasme.assistant 10888 0 /data/user/0/z default 3002 0 1\n\
          com.example.spy 10500 0 /data/user/0/y default 3002 0 1\n",
     )
     .unwrap();
@@ -565,6 +566,56 @@ fn mic_gate_follows_calls() {
     let _ = d.wait();
 }
 
+/// The settings file of an existing installation holds every value, so the new default alone would
+/// not let Assistant's dictation through. Upgrades once; what the user changes afterwards stays.
+#[test]
+fn assistant_dictation_after_an_update() {
+    const OLD: &str = "io.github.capsopasme.audioinput,org.fcitx.fcitx5.android";
+    const DICTATING: &str = "recs 10888,6,0,15,20,io.github.capsopasme.assistant";
+    let e = Env::new("assistant");
+    let conf = e.root.join("data/config.conf");
+    let mut text = std::fs::read_to_string(&conf).unwrap();
+    text.push_str(&format!("MIC_IME_APPS={OLD}\n"));
+    std::fs::write(&conf, &text).unwrap();
+
+    let mut d = e.daemon();
+    assert_eq!(
+        e.ok(&["get", "MIC_IME_APPS"]).trim(),
+        format!("{OLD},io.github.capsopasme.assistant")
+    );
+    assert!(std::fs::read_to_string(&conf)
+        .unwrap()
+        .contains("capsopasme.assistant\n"));
+
+    // open only while it records: not by being allowed, and 1 s after it stops at the latest
+    e.ok(&["mic", "on"]);
+    assert_eq!(e.kv("mic"), "closed");
+    e.ctl(DICTATING);
+    e.wait_kv("mic", "open");
+    assert_eq!(e.kv("mic_why"), "ime:io.github.capsopasme.assistant");
+    // the module's own recorder stays out meanwhile
+    assert_eq!(e.kv("mic_blocked"), "1");
+    // another app that goes on recording doesn't keep it open
+    e.ctl(&format!("{DICTATING} 10500,1,0,15,9,com.example.spy"));
+    e.ctl("recs 10500,1,0,15,9,com.example.spy");
+    e.wait_kv("mic", "closed");
+    e.ctl("recs ");
+
+    // the user takes it out again: at once, and for good
+    e.ok(&["set", "MIC_IME_APPS", OLD]);
+    e.ctl(DICTATING);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.kv("mic"), "closed");
+    e.ctl("recs ");
+    e.ok(&["quit"]);
+    d.wait().unwrap();
+    let mut d = e.daemon();
+    assert_eq!(e.ok(&["get", "MIC_IME_APPS"]).trim(), OLD);
+    e.ok(&["mic", "off"]);
+    e.ok(&["quit"]);
+    let _ = d.wait();
+}
+
 /// A daemon from before 1.1, as it answers on the socket: ping, status, quit; anything newer is
 /// an unknown command. Holds the daemon lock like the real one.
 fn spawn_old_daemon(e: &Env, state: &str) -> Child {
@@ -573,7 +624,8 @@ import fcntl, os, socket, sys
 run, state = sys.argv[1], sys.argv[2]
 os.makedirs(run, mode=0o700, exist_ok=True)
 lock = open(os.path.join(run, "daemon.lock"), "a")
-fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+# waits: a daemon that just quit takes its socket away a moment before it lets go of the lock
+fcntl.flock(lock, fcntl.LOCK_EX)
 path = os.path.join(run, "sock")
 if os.path.exists(path):
     os.unlink(path)
