@@ -624,7 +624,8 @@ import fcntl, os, socket, sys
 run, state = sys.argv[1], sys.argv[2]
 os.makedirs(run, mode=0o700, exist_ok=True)
 lock = open(os.path.join(run, "daemon.lock"), "a")
-fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+# waits: a daemon that just quit takes its socket away a moment before it lets go of the lock
+fcntl.flock(lock, fcntl.LOCK_EX)
 path = os.path.join(run, "sock")
 if os.path.exists(path):
     os.unlink(path)
